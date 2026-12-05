@@ -1,0 +1,27 @@
+# Builds the FML gateway image from this branch and pushes it to Artifact
+# Registry. Run from the repository root:
+#
+#   gcloud builds submit --project fml-app-prod --config fml/cloudbuild.yaml .
+#
+# transports/Dockerfile.local builds from the local module sources through a Go
+# workspace. The release Dockerfile (transports/Dockerfile) sets GOWORK=off and
+# takes core/, framework/ and plugins/ from their published versions, so it
+# would silently leave out every patch this branch carries outside transports/.
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args:
+      - build
+      - --file=transports/Dockerfile.local
+      - --build-arg=VERSION=${_VERSION}
+      - --tag=${_IMAGE}:v${_VERSION}
+      - .
+images:
+  - ${_IMAGE}:v${_VERSION}
+substitutions:
+  _IMAGE: us-central1-docker.pkg.dev/fml-app-prod/fml/bifrost
+  # <upstream release>-fml.<our revision on that release>
+  _VERSION: 2.8.0-fml.1
+options:
+  # The UI's vite build runs out of memory on small builders.
+  machineType: E2_HIGHCPU_32
+timeout: 3600s
