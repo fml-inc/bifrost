@@ -72,7 +72,7 @@ This pushes `us-central1-docker.pkg.dev/fml-app-prod/fml/bifrost:v<version>`.
 The version is `<upstream release>-fml.<revision>`; bump the revision in
 `fml/cloudbuild.yaml` for every rebuild, and never push over an existing tag.
 The gateway's Terraform (`infra/gcp/terraform/subscription-gateway` in
-`fml-inc/fml`) pins the image by that tag.
+`fml-inc/fml`) pins the image by that tag and its digest.
 
 The build uses `transports/Dockerfile.local`, not the release Dockerfile. See
 the comment in `fml/cloudbuild.yaml` for why that matters.
@@ -84,9 +84,10 @@ gh repo sync fml-inc/bifrost --branch main
 gh repo sync fml-inc/bifrost --branch dev
 ```
 
-The mirrors are not protected, which is what lets this fast-forward them. There
-is no scheduled job for it: GitHub Actions are left off in the fork so that
-upstream's own workflows do not run here.
+The mirrors are not protected, which is what lets this fast-forward them. The
+sync is manual: nothing in the fork runs it on a schedule. GitHub Actions are
+enabled here, so upstream's own workflows run on pull requests in the fork; they
+are not required by the `fml/release` ruleset.
 
 ## Move to a new upstream release
 
@@ -94,28 +95,44 @@ upstream's own workflows do not run here.
 force-pushed, and a pull request into it is squashed. So the new state is built
 on the side and then proposed as one commit that replaces the branch's contents.
 
-1. Sync the mirrors and fetch the new `transports/v<release>` tag.
+The commands assume a plain clone of `fml-inc/bifrost`, where the fork is the
+remote `origin`.
+
+1. Sync the mirrors, then `git fetch origin` so that `origin/fml/release` and
+   the new `transports/v<release>` tag are current.
 2. Build the new state on a scratch branch cut from that tag: re-apply each
    remaining upstream patch (`gh pr diff <number> --repo maximhq/bifrost | git
    apply --3way`, excluding the changelog and harness files), then bring over
-   the FML-only change and this `fml/` folder from `fml/release`.
+   the FML-only change and this `fml/` folder from `origin/fml/release`.
 3. Run the Go tests for the packages the patches touch, with a Go workspace
    over `core`, `framework`, `transports` and every plugin so local sources are
    used.
-4. Cut a branch from `fml/release`, make its contents identical to the scratch
-   branch, and open a pull request with it:
+4. Commit everything on the scratch branch. `git apply --3way` only stages its
+   changes, and the next step copies from the branch's last commit, not from
+   the working tree: uncommitted patches would be left behind and the copy
+   would be the bare upstream tag.
 
    ```bash
-   git switch -c fml/upgrade-<release> fml/fml/release
+   git add -A
+   git commit -m "Scratch: transports/v<release> with FML patches"
+   git status --short   # must print nothing
+   ```
+5. Cut a branch from `origin/fml/release`, make its contents identical to the
+   scratch commit, and open a pull request with it:
+
+   ```bash
+   git switch -c fml/upgrade-<release> origin/fml/release
    git restore --source=<scratch branch> --staged --worktree .
+   git diff --quiet <scratch branch> && echo "matches the scratch branch"
    git commit -m "Move to upstream transports/v<release>"
    ```
 
    The diff is everything upstream changed between the two releases, plus any
    change to the patches. Update the base tag and the tables in this file in
    the same pull request.
-5. Bump `_VERSION`, build, and verify the image against a keyless gateway
-   before changing the Terraform pin: a subscription request through Claude
+6. Bump `_VERSION`, build, resolve the new image's digest once, and verify
+   that digest against a keyless gateway before setting the Terraform pin to
+   the same digest: a subscription request through Claude
    Code and through Codex, a log row with `provider_response_id` set, and a
    page from the request-metadata feed.
 
