@@ -114,7 +114,7 @@ func fmlExportSeqFloor() (int64, error) {
 // tail of the WAL: the store would reopen at an older mark and reuse numbers a reader has
 // passed. So this one write is committed with synchronous=FULL, on a connection held for
 // the purpose and set back afterwards. It happens once per reservation block, not per log
-// write. Postgres commits are durable as configured and need nothing here.
+// write. On Postgres the same write is made with synchronous_commit on for its transaction.
 func storeFMLExportMark(db *gorm.DB, reserved int64) error {
 	write := func(tx *gorm.DB) error {
 		return tx.Clauses(clause.OnConflict{
@@ -122,10 +122,28 @@ func storeFMLExportMark(db *gorm.DB, reserved int64) error {
 			DoUpdates: clause.AssignmentColumns([]string{"reserved_seq"}),
 		}).Create(&FMLExportState{Name: fmlExportStateName, ReservedSeq: reserved}).Error
 	}
-	if db.Dialector.Name() != "sqlite" {
+	switch db.Dialector.Name() {
+	case "sqlite":
+		return withSQLiteDurableCommit(db, write)
+	case "postgres":
+		return withPostgresDurableCommit(db, write)
+	default:
 		return write(db)
 	}
-	return withSQLiteDurableCommit(db, write)
+}
+
+// withPostgresDurableCommit runs fn in a transaction that is flushed to disk before its
+// commit returns, whatever the session inherited. A database or role can set
+// synchronous_commit to off, and a commit acknowledged under that setting can be lost in a
+// crash. SET LOCAL lasts for this transaction only, so ordinary log writes keep the commit
+// mode they were configured with.
+func withPostgresDurableCommit(db *gorm.DB, fn func(tx *gorm.DB) error) error {
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec("SET LOCAL synchronous_commit = on").Error; err != nil {
+			return fmt.Errorf("set synchronous_commit for the fml_export_seq mark: %w", err)
+		}
+		return fn(tx)
+	})
 }
 
 // withSQLiteDurableCommit runs fn on one connection with synchronous=FULL, so that what fn

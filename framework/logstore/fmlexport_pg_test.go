@@ -78,3 +78,41 @@ func TestFMLExportSequencePG_FirstStartDoesNotScanLogsWithoutTheIndex(t *testing
 	require.NoError(t, again.start(ctx, tight))
 	assert.Equal(t, int64(74), again.last)
 }
+
+// A Postgres database or role can run with synchronous_commit off, where an acknowledged
+// commit can be lost in a crash. The mark is committed with it on, for that transaction
+// only: the session's own setting is what ordinary log writes keep using.
+func TestFMLExportSequencePG_TheMarkIsCommittedWithSynchronousCommitOn(t *testing.T) {
+	_, db := setupPerfTestDB(t)
+	t.Cleanup(func() { _ = db.Exec("DROP TABLE IF EXISTS fml_export_state").Error })
+
+	relaxed, err := gorm.Open(postgres.Open(postgresDSN+" synchronous_commit=off"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	relaxedSQL, err := relaxed.DB()
+	require.NoError(t, err)
+	relaxedSQL.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = relaxedSQL.Close() })
+	setting := func(db *gorm.DB) string {
+		var value string
+		require.NoError(t, db.Raw("SHOW synchronous_commit").Scan(&value).Error)
+		return value
+	}
+	require.Equal(t, "off", setting(relaxed), "the session inherits a relaxed commit mode")
+
+	during := ""
+	require.NoError(t, relaxed.Callback().Create().Before("gorm:create").Register("fml:probe_commit", func(tx *gorm.DB) {
+		if tx.Statement.Table == "fml_export_state" {
+			var value string
+			if tx.Session(&gorm.Session{NewDB: true}).Raw("SHOW synchronous_commit").Scan(&value).Error == nil {
+				during = value
+			}
+		}
+	}))
+	require.NoError(t, storeFMLExportMark(relaxed, 4096))
+	assert.Equal(t, "on", during, "the mark's transaction is flushed before it returns")
+	assert.Equal(t, "off", setting(relaxed), "and the session's own mode is untouched")
+
+	var state FMLExportState
+	require.NoError(t, relaxed.Where("name = ?", fmlExportStateName).First(&state).Error)
+	assert.Equal(t, int64(4096), state.ReservedSeq)
+}
