@@ -7,13 +7,33 @@ merged yet.
 
 ## Branches
 
-| Branch        | Contents                                                                 |
-| ------------- | ------------------------------------------------------------------------ |
-| `main`, `dev` | Untouched mirrors of upstream. Never commit to them.                     |
-| `fml/release` | An upstream release tag plus the patches below, and this `fml/` folder. |
+| Branch        | Contents                                                                                     |
+| ------------- | -------------------------------------------------------------------------------------------- |
+| `fml/release` | The default branch: an upstream release tag plus the patches below, and this `fml/` folder. |
+| `main`, `dev` | Untouched mirrors of upstream. Never commit to them.                                         |
+
+`fml/release` is the default branch so that the organization's branch
+protection, which follows the default branch, covers the code the gateway runs
+and leaves the mirrors free to be synced.
 
 Upstream pull requests are opened from a personal fork, not from here, so this
 repository carries nothing that is not either upstream or listed below.
+
+## Changing `fml/release`
+
+Every change lands through a pull request in this repository. The branch cannot
+be pushed to directly, force-pushed or deleted; a pull request needs one
+approval and is squash-merged.
+
+`gh` treats a fork's parent as the default target, so name this repository
+explicitly or the pull request opens against `maximhq/bifrost`:
+
+```bash
+gh pr create --repo fml-inc/bifrost --base fml/release
+```
+
+A change to the gateway's behavior is not live until an image is built from the
+merged branch and the Terraform pin is moved to it (see Build).
 
 ## Patches carried
 
@@ -52,7 +72,7 @@ This pushes `us-central1-docker.pkg.dev/fml-app-prod/fml/bifrost:v<version>`.
 The version is `<upstream release>-fml.<revision>`; bump the revision in
 `fml/cloudbuild.yaml` for every rebuild, and never push over an existing tag.
 The gateway's Terraform (`infra/gcp/terraform/subscription-gateway` in
-`fml-inc/fml`) pins the image by that tag.
+`fml-inc/fml`) pins the image by that tag and its digest.
 
 The build uses `transports/Dockerfile.local`, not the release Dockerfile. See
 the comment in `fml/cloudbuild.yaml` for why that matters.
@@ -64,18 +84,73 @@ gh repo sync fml-inc/bifrost --branch main
 gh repo sync fml-inc/bifrost --branch dev
 ```
 
-There is no scheduled job for this: GitHub Actions are left off in the fork so
-that upstream's own workflows do not run here.
+The mirrors are not protected, which is what lets this fast-forward them. The
+sync is manual: nothing in the fork runs it on a schedule. GitHub Actions are
+turned off for the fork (repository settings, Actions, "Disable actions"), so
+upstream's own workflows do not run here: they expect upstream's runners and
+either fail to start or stay queued. The `fml/release` ruleset requires no
+status checks. Confirm the current setting with
+`gh api repos/fml-inc/bifrost/actions/permissions`.
 
 ## Move to a new upstream release
 
-1. Sync the mirrors and fetch the new `transports/v<release>` tag.
-2. Create the new branch state from that tag and re-apply each remaining patch
-   (`gh pr diff <number> --repo maximhq/bifrost | git apply --3way`, excluding
-   the changelog and harness files).
+`fml/release` cannot be rebased onto the new tag, because it cannot be
+force-pushed, and a pull request into it is squashed. So the new state is built
+on the side and then proposed as one commit that replaces the branch's contents.
+
+The commands assume a plain clone of `fml-inc/bifrost`, where the fork is the
+remote `origin`.
+
+1. Sync the mirrors, then fetch the release branch from the fork and the new
+   tag from upstream. The mirror sync moves branches only, so the fork may not
+   have the tag:
+
+   ```bash
+   git fetch origin
+   git fetch https://github.com/maximhq/bifrost.git \
+     refs/tags/transports/v<release>:refs/tags/transports/v<release>
+   git rev-parse --verify transports/v<release>^{commit}
+   ```
+2. Build the new state on a scratch branch cut from that tag: re-apply each
+   remaining upstream patch (`gh pr diff <number> --repo maximhq/bifrost | git
+   apply --3way`, excluding the changelog and harness files), then bring over
+   the FML-only change and this `fml/` folder from `origin/fml/release`. On the
+   same branch, set `_VERSION` in `fml/cloudbuild.yaml` to the new
+   `<upstream release>-fml.1`, and update the base tag and the tables in this
+   file. Everything the release needs is then in the tree that gets reviewed.
 3. Run the Go tests for the packages the patches touch, with a Go workspace
    over `core`, `framework`, `transports` and every plugin so local sources are
    used.
-4. Bump `_VERSION`, build, and verify the image against a keyless gateway
-   before changing the Terraform pin: a subscription request through Claude
-   Code and through Codex, and a log row with `provider_response_id` set.
+4. Commit everything on the scratch branch. `git apply --3way` only stages its
+   changes, and the next step copies from the branch's last commit, not from
+   the working tree: uncommitted patches would be left behind and the copy
+   would be the bare upstream tag.
+
+   ```bash
+   git add -A
+   git commit -m "Scratch: transports/v<release> with FML patches"
+   git status --short   # must print nothing
+   ```
+5. Cut a branch from `origin/fml/release`, make its contents identical to the
+   scratch commit, and open a pull request with it:
+
+   ```bash
+   git switch -c fml/upgrade-<release> origin/fml/release
+   git restore --source=<scratch branch> --staged --worktree .
+   git diff --quiet <scratch branch> && echo "matches the scratch branch"
+   git commit -m "Move to upstream transports/v<release>"
+   ```
+
+   The diff is everything upstream changed between the two releases, plus any
+   change to the patches, the version bump, and this file.
+6. After the pull request is merged, build from a clean checkout of the merged
+   `fml/release` commit, with no local edits: the build pushes the tag named by
+   the committed `_VERSION`. Resolve the new image's digest once, and verify
+   that digest against a keyless gateway before setting the Terraform pin to
+   the same digest: a subscription request through Claude
+   Code and through Codex, a log row with `provider_response_id` set, and a
+   page from the request-metadata feed.
+
+Because the merge is a squash, `fml/release` does not have the new tag as an
+ancestor afterwards. Do not try to `git merge` an upstream tag into it; always
+build from the tag as above.
