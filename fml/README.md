@@ -114,7 +114,10 @@ remote `origin`.
 2. Build the new state on a scratch branch cut from that tag: re-apply each
    remaining upstream patch (`gh pr diff <number> --repo maximhq/bifrost | git
    apply --3way`, excluding the changelog and harness files), then bring over
-   the FML-only change and this `fml/` folder from `origin/fml/release`.
+   the FML-only change and this `fml/` folder from `origin/fml/release`. On the
+   same branch, set `_VERSION` in `fml/cloudbuild.yaml` to the new
+   `<upstream release>-fml.1`, and update the base tag and the tables in this
+   file. Everything the release needs is then in the tree that gets reviewed.
 3. Run the Go tests for the packages the patches touch, with a Go workspace
    over `core`, `framework`, `transports` and every plugin so local sources are
    used.
@@ -139,9 +142,10 @@ remote `origin`.
    ```
 
    The diff is everything upstream changed between the two releases, plus any
-   change to the patches. Update the base tag and the tables in this file in
-   the same pull request.
-6. Bump `_VERSION`, build, resolve the new image's digest once, and verify
+   change to the patches, the version bump, and this file.
+6. After the pull request is merged, build from a clean checkout of the merged
+   `fml/release` commit, with no local edits: the build pushes the tag named by
+   the committed `_VERSION`. Resolve the new image's digest once, and verify
    that digest against a keyless gateway before setting the Terraform pin to
    the same digest: a subscription request through Claude
    Code and through Codex, a log row with `provider_response_id` set, and a
