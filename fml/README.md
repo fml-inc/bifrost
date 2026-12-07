@@ -37,7 +37,17 @@ number is never issued twice: the highest number that may have been issued is
 kept in its own one-row table, `fml_export_state`, because the log rows that
 carry the numbers are deleted by retention and cleanup. A restart can therefore
 leave a gap of up to 1024 numbers, which a reader paging by `after` does not
-notice. It assumes a
+notice.
+
+The first start of a build that keeps this mark (`v2.8.0-fml.3`) records the
+highest number on the rows that still exist. It cannot know about rows that
+were deleted earlier, so for that one upgrade start the gateway with
+`BIFROST_FML_EXPORT_SEQ_FLOOR=<the reader's cursor>`: the sequence then starts
+above everything the reader has passed. The variable does nothing once the mark
+is past it. A value that is not a non-negative integer stops log writes with an
+error naming the variable.
+
+It assumes a
 single gateway process writes the log store, and rows written before the column
 existed are not part of it. ClickHouse log stores are not supported.
 

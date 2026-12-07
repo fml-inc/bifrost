@@ -5,6 +5,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -67,14 +70,62 @@ type FMLExportState struct {
 // TableName sets the table name.
 func (FMLExportState) TableName() string { return "fml_export_state" }
 
-// reserve stores a high-water mark that covers through, plus a block.
-func (q *fmlExportSequencer) reserve(ctx context.Context, db *gorm.DB, through int64) error {
-	reserved := through + fmlExportSeqBlock
-	err := db.WithContext(ctx).Clauses(clause.OnConflict{
+// FMLExportSeqFloorEnv names an environment variable holding a number the sequence must
+// start above: the cursor of a reader that existed before the mark did. The rows such a
+// reader passed may have been deleted before the mark was first stored, and then nothing
+// in the store says how far it read. Set it to the reader's cursor for the first start of
+// a build that keeps the mark; it does nothing once the mark is past it, and can be left
+// set or removed.
+const FMLExportSeqFloorEnv = "BIFROST_FML_EXPORT_SEQ_FLOOR"
+
+// fmlExportSeqFloor reads FMLExportSeqFloorEnv. Unset is zero. A value that is not a
+// non-negative integer is an error, not zero: ignoring it would quietly drop the
+// protection the operator asked for.
+func fmlExportSeqFloor() (int64, error) {
+	value := strings.TrimSpace(os.Getenv(FMLExportSeqFloorEnv))
+	if value == "" {
+		return 0, nil
+	}
+	floor, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || floor < 0 {
+		return 0, fmt.Errorf("%s must be a non-negative integer, got %q", FMLExportSeqFloorEnv, value)
+	}
+	return floor, nil
+}
+
+// storeFMLExportMark writes the mark. It is only ever called with a value above the one
+// stored, by the single writer that holds the sequencer or by the migration.
+func storeFMLExportMark(db *gorm.DB, reserved int64) error {
+	return db.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "name"}},
 		DoUpdates: clause.AssignmentColumns([]string{"reserved_seq"}),
 	}).Create(&FMLExportState{Name: fmlExportStateName, ReservedSeq: reserved}).Error
-	if err != nil {
+}
+
+// adoptFMLExportSeqFromRows raises the stored mark to the highest number on the log rows,
+// and never lowers it. The comparison is made here, not in SQL.
+func adoptFMLExportSeqFromRows(db *gorm.DB) error {
+	var highest sql.NullInt64
+	if err := db.Model(&Log{}).Select("MAX(fml_export_seq)").Row().Scan(&highest); err != nil {
+		return fmt.Errorf("read highest fml_export_seq: %w", err)
+	}
+	var stored FMLExportState
+	if err := db.Where("name = ?", fmlExportStateName).Limit(1).Find(&stored).Error; err != nil {
+		return fmt.Errorf("read the fml_export_seq high-water mark: %w", err)
+	}
+	if highest.Int64 <= stored.ReservedSeq {
+		return nil
+	}
+	if err := storeFMLExportMark(db, highest.Int64); err != nil {
+		return fmt.Errorf("store the fml_export_seq high-water mark: %w", err)
+	}
+	return nil
+}
+
+// reserve stores a high-water mark that covers through, plus a block.
+func (q *fmlExportSequencer) reserve(ctx context.Context, db *gorm.DB, through int64) error {
+	reserved := through + fmlExportSeqBlock
+	if err := storeFMLExportMark(db.WithContext(ctx), reserved); err != nil {
 		return fmt.Errorf("store the fml_export_seq high-water mark: %w", err)
 	}
 	q.reserved = reserved
@@ -106,8 +157,12 @@ func (q *fmlExportSequencer) write(ctx context.Context, db *gorm.DB, count int, 
 		if err := row.Scan(&highest); err != nil {
 			return fmt.Errorf("read highest fml_export_seq: %w", err)
 		}
+		floor, err := fmlExportSeqFloor()
+		if err != nil {
+			return err
+		}
 		q.reserved = stored.ReservedSeq
-		q.last = max(stored.ReservedSeq, highest.Int64)
+		q.last = max(stored.ReservedSeq, highest.Int64, floor)
 		q.ready = true
 	}
 	if need := q.last + int64(count); need > q.reserved {

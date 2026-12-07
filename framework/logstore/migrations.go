@@ -6740,8 +6740,15 @@ func retentionAutovacuumMigration(ctx context.Context, logger schemas.Logger) *m
 
 // migrationCreateFMLExportState creates fml_export_state, the one-row table that holds the
 // request-metadata feed's high-water mark (see fmlexport.go). The mark lives apart from the
-// log rows because those are deleted by retention and cleanup. The table starts empty: the
-// store writes the row before it hands out its first number.
+// log rows because those are deleted by retention and cleanup.
+//
+// The mark starts at the highest number on the rows that exist now. A store written by a
+// build that kept no mark has a reader that may already have passed that number, and the
+// cleanup that runs after startup can delete the row carrying it before the first new
+// write; read then, the rows would give a lower number and the next request would reuse
+// one the reader has passed. Migrations run before any cleanup, so it is recorded here.
+// Numbers whose rows were deleted before this migration cannot be recovered from the
+// rows; FMLExportSeqFloorEnv covers those.
 func migrationCreateFMLExportState(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
 	migrationName := "fml_export_state_init"
 	logger.Info("[logstore] starting migration %s", migrationName)
@@ -6752,10 +6759,12 @@ func migrationCreateFMLExportState(ctx context.Context, db *gorm.DB, logger sche
 		ID: migrationName,
 		Migrate: func(tx *gorm.DB) error {
 			tx = tx.WithContext(ctx)
-			if tx.Migrator().HasTable(&FMLExportState{}) {
-				return nil
+			if !tx.Migrator().HasTable(&FMLExportState{}) {
+				if err := tx.Migrator().CreateTable(&FMLExportState{}); err != nil {
+					return err
+				}
 			}
-			return tx.Migrator().CreateTable(&FMLExportState{})
+			return adoptFMLExportSeqFromRows(tx)
 		},
 		Rollback: func(tx *gorm.DB) error {
 			return tx.WithContext(ctx).Migrator().DropTable(&FMLExportState{})

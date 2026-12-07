@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/maximhq/bifrost/framework/migrator"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -332,6 +333,87 @@ func TestFMLExportSequence_AdoptsRowsWrittenBeforeTheMarkExisted(t *testing.T) {
 	var state FMLExportState
 	require.NoError(t, store.db.Where("name = ?", fmlExportStateName).First(&state).Error)
 	assert.GreaterOrEqual(t, state.ReservedSeq, after[0].Seq, "the stored mark covers every number handed out")
+}
+
+// Upgrading from a build that kept no mark: the reader has passed the highest row, the
+// migration runs, and cleanup deletes that row before the first new write. The number must
+// already be on record by then.
+func TestFMLExportSequence_UpgradeRecordsTheHighestRowBeforeCleanupCanDeleteIt(t *testing.T) {
+	ctx := context.Background()
+	store := newFMLExportStore(t, "upgrade.db")
+	started := time.Date(2026, 12, 5, 19, 0, 0, 0, time.UTC)
+
+	// The store as the previous build left it: sequenced rows, no state table, and the
+	// migration not yet applied.
+	require.NoError(t, store.db.Migrator().DropTable(&FMLExportState{}))
+	require.NoError(t, store.db.Table(migrator.DefaultOptions.TableName).Where("id = ?", "fml_export_state_init").Delete(nil).Error)
+	for index, id := range []string{"kept", "stale"} {
+		row := fmlLog(id, started)
+		seq := int64(72 + index)
+		row.FMLExportSeq = &seq
+		if id == "stale" {
+			row.Status = "processing"
+		}
+		require.NoError(t, store.db.Create(row).Error)
+	}
+	const cursor = int64(73) // the reader has copied through the highest row
+
+	require.NoError(t, migrationCreateFMLExportState(ctx, store.db, testLogger{}))
+	// Startup cleanup removes the highest row before anything new is written.
+	require.NoError(t, store.Flush(ctx, started.Add(time.Hour)))
+
+	require.NoError(t, store.CreateIfNotExists(ctx, fmlLog("next", started)))
+	after, err := store.ListFMLRequestMetadata(ctx, cursor, 10)
+	require.NoError(t, err)
+	require.Equal(t, []string{"next"}, fmlIDs(after), "the first request after the upgrade is delivered")
+}
+
+// The migration never lowers a mark that is already higher than the rows.
+func TestFMLExportSequence_AdoptingRowsDoesNotLowerTheMark(t *testing.T) {
+	ctx := context.Background()
+	store := newFMLExportStore(t, "no-lower.db")
+	started := time.Date(2026, 12, 5, 19, 0, 0, 0, time.UTC)
+	require.NoError(t, store.CreateIfNotExists(ctx, fmlLog("a", started)))
+	var before FMLExportState
+	require.NoError(t, store.db.Where("name = ?", fmlExportStateName).First(&before).Error)
+	require.Greater(t, before.ReservedSeq, int64(1))
+
+	require.NoError(t, adoptFMLExportSeqFromRows(store.db))
+	var after FMLExportState
+	require.NoError(t, store.db.Where("name = ?", fmlExportStateName).First(&after).Error)
+	assert.Equal(t, before.ReservedSeq, after.ReservedSeq)
+}
+
+// Rows a reader passed can have been deleted before the mark was ever stored. Nothing in the
+// store records them, so the operator supplies the reader's cursor as a floor.
+func TestFMLExportSequence_StartsAboveAConfiguredFloor(t *testing.T) {
+	ctx := context.Background()
+	started := time.Date(2026, 12, 5, 19, 0, 0, 0, time.UTC)
+
+	t.Setenv(FMLExportSeqFloorEnv, "5000")
+	store := newFMLExportStore(t, "floor.db")
+	require.NoError(t, store.CreateIfNotExists(ctx, fmlLog("a", started)))
+	rows, err := store.ListFMLRequestMetadata(ctx, 5000, 10)
+	require.NoError(t, err)
+	require.Equal(t, []string{"a"}, fmlIDs(rows))
+
+	// A floor below the mark changes nothing, so it is safe to leave set.
+	t.Setenv(FMLExportSeqFloorEnv, "10")
+	lower := newFMLExportStore(t, "floor-lower.db")
+	seq := int64(900)
+	old := fmlLog("old", started)
+	old.FMLExportSeq = &seq
+	require.NoError(t, lower.db.Create(old).Error)
+	require.NoError(t, lower.CreateIfNotExists(ctx, fmlLog("b", started)))
+	rows, err = lower.ListFMLRequestMetadata(ctx, 900, 10)
+	require.NoError(t, err)
+	require.Equal(t, []string{"b"}, fmlIDs(rows))
+
+	// A floor that is not a number stops the write instead of being ignored.
+	t.Setenv(FMLExportSeqFloorEnv, "seventy-three")
+	bad := newFMLExportStore(t, "floor-bad.db")
+	err = bad.CreateIfNotExists(ctx, fmlLog("c", started))
+	require.ErrorContains(t, err, FMLExportSeqFloorEnv)
 }
 
 // A batch larger than a reservation block is covered before any of it is written.
