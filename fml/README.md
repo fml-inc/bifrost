@@ -43,9 +43,12 @@ The first start of a build that keeps this mark (`v2.8.0-fml.3`) records the
 highest number on the rows that still exist. It cannot know about rows that
 were deleted earlier, so for that one upgrade start the gateway with
 `BIFROST_FML_EXPORT_SEQ_FLOOR=<the reader's cursor>`: the sequence then starts
-above everything the reader has passed. The variable does nothing once the mark
-is past it. A value that is not a non-negative integer stops log writes with an
-error naming the variable.
+above everything the reader has passed. The log store records the floor when it
+opens, before any request is logged, so one start with it set is enough even if
+that process exits without logging anything. The variable does nothing once the
+mark is past it. The gateway does not start with a value that is not a
+non-negative integer; the error names the variable. If the sequence ever reaches
+the top of its range, log writes fail with an error instead of wrapping.
 
 It assumes a
 single gateway process writes the log store, and rows written before the column

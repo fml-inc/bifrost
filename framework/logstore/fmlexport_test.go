@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -319,12 +321,21 @@ func TestFMLExportSequence_AdoptsRowsWrittenBeforeTheMarkExisted(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "adopted.db")
 	started := time.Date(2026, 12, 5, 19, 0, 0, 0, time.UTC)
 
-	store, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: path}, testLogger{})
+	// What the previous build left: a sequenced row and no mark.
+	legacy, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: path}, testLogger{})
 	require.NoError(t, err)
 	old := fmlLog("old", started)
 	seq := int64(5000)
 	old.FMLExportSeq = &seq
-	require.NoError(t, store.db.Create(old).Error)
+	require.NoError(t, legacy.db.Create(old).Error)
+	require.NoError(t, legacy.db.Where("name = ?", fmlExportStateName).Delete(&FMLExportState{}).Error)
+	require.NoError(t, legacy.Close(ctx))
+
+	store, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: path}, testLogger{})
+	require.NoError(t, err)
+	var opened FMLExportState
+	require.NoError(t, store.db.Where("name = ?", fmlExportStateName).First(&opened).Error)
+	assert.GreaterOrEqual(t, opened.ReservedSeq, seq, "the mark is stored when the store opens")
 	require.NoError(t, store.CreateIfNotExists(ctx, fmlLog("new", started)))
 
 	after, err := store.ListFMLRequestMetadata(ctx, seq, 10)
@@ -340,13 +351,15 @@ func TestFMLExportSequence_AdoptsRowsWrittenBeforeTheMarkExisted(t *testing.T) {
 // already be on record by then.
 func TestFMLExportSequence_UpgradeRecordsTheHighestRowBeforeCleanupCanDeleteIt(t *testing.T) {
 	ctx := context.Background()
-	store := newFMLExportStore(t, "upgrade.db")
+	path := filepath.Join(t.TempDir(), "upgrade.db")
 	started := time.Date(2026, 12, 5, 19, 0, 0, 0, time.UTC)
 
 	// The store as the previous build left it: sequenced rows, no state table, and the
 	// migration not yet applied.
-	require.NoError(t, store.db.Migrator().DropTable(&FMLExportState{}))
-	require.NoError(t, store.db.Table(migrator.DefaultOptions.TableName).Where("id = ?", "fml_export_state_init").Delete(nil).Error)
+	legacy, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: path}, testLogger{})
+	require.NoError(t, err)
+	require.NoError(t, legacy.db.Migrator().DropTable(&FMLExportState{}))
+	require.NoError(t, legacy.db.Table(migrator.DefaultOptions.TableName).Where("id = ?", "fml_export_state_init").Delete(nil).Error)
 	for index, id := range []string{"kept", "stale"} {
 		row := fmlLog(id, started)
 		seq := int64(72 + index)
@@ -354,12 +367,15 @@ func TestFMLExportSequence_UpgradeRecordsTheHighestRowBeforeCleanupCanDeleteIt(t
 		if id == "stale" {
 			row.Status = "processing"
 		}
-		require.NoError(t, store.db.Create(row).Error)
+		require.NoError(t, legacy.db.Create(row).Error)
 	}
+	require.NoError(t, legacy.Close(ctx))
 	const cursor = int64(73) // the reader has copied through the highest row
 
-	require.NoError(t, migrationCreateFMLExportState(ctx, store.db, testLogger{}))
-	// Startup cleanup removes the highest row before anything new is written.
+	// The new build starts: the migration runs, then startup cleanup removes the highest
+	// row before anything new is written.
+	store, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: path}, testLogger{})
+	require.NoError(t, err)
 	require.NoError(t, store.Flush(ctx, started.Add(time.Hour)))
 
 	require.NoError(t, store.CreateIfNotExists(ctx, fmlLog("next", started)))
@@ -399,21 +415,88 @@ func TestFMLExportSequence_StartsAboveAConfiguredFloor(t *testing.T) {
 
 	// A floor below the mark changes nothing, so it is safe to leave set.
 	t.Setenv(FMLExportSeqFloorEnv, "10")
-	lower := newFMLExportStore(t, "floor-lower.db")
+	lowerPath := filepath.Join(t.TempDir(), "floor-lower.db")
+	seeded, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: lowerPath}, testLogger{})
+	require.NoError(t, err)
 	seq := int64(900)
 	old := fmlLog("old", started)
 	old.FMLExportSeq = &seq
-	require.NoError(t, lower.db.Create(old).Error)
+	require.NoError(t, seeded.db.Create(old).Error)
+	require.NoError(t, seeded.Close(ctx))
+	lower, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: lowerPath}, testLogger{})
+	require.NoError(t, err)
 	require.NoError(t, lower.CreateIfNotExists(ctx, fmlLog("b", started)))
 	rows, err = lower.ListFMLRequestMetadata(ctx, 900, 10)
 	require.NoError(t, err)
 	require.Equal(t, []string{"b"}, fmlIDs(rows))
 
-	// A floor that is not a number stops the write instead of being ignored.
+	// A floor that is not a number stops the store from opening instead of being ignored.
 	t.Setenv(FMLExportSeqFloorEnv, "seventy-three")
-	bad := newFMLExportStore(t, "floor-bad.db")
-	err = bad.CreateIfNotExists(ctx, fmlLog("c", started))
+	_, err = newSqliteLogStore(ctx, &SQLiteConfig{Path: filepath.Join(t.TempDir(), "floor-bad.db")}, testLogger{})
 	require.ErrorContains(t, err, FMLExportSeqFloorEnv)
+}
+
+// The operator sets the floor for one start. If that process exits before it writes a log
+// row, the floor must already be on record: the next start, without the variable, has
+// nothing else to go by.
+func TestFMLExportSequence_AFloorIsRecordedEvenIfNothingIsWritten(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "floor-restart.db")
+	started := time.Date(2026, 12, 5, 19, 0, 0, 0, time.UTC)
+	const cursor = int64(73) // a legacy reader's cursor; no row survives to show it
+
+	t.Setenv(FMLExportSeqFloorEnv, "73")
+	store, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: path}, testLogger{})
+	require.NoError(t, err)
+	require.NoError(t, store.Close(ctx))
+
+	t.Setenv(FMLExportSeqFloorEnv, "")
+	reopened, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: path}, testLogger{})
+	require.NoError(t, err)
+	require.NoError(t, reopened.CreateIfNotExists(ctx, fmlLog("next", started)))
+	rows, err := reopened.ListFMLRequestMetadata(ctx, cursor, 10)
+	require.NoError(t, err)
+	require.Equal(t, []string{"next"}, fmlIDs(rows))
+}
+
+// At the top of the range there is no number left. The write must fail before it touches
+// the mark or the rows, not wrap around to a number no reader will reach.
+func TestFMLExportSequence_RefusesToWrapAround(t *testing.T) {
+	ctx := context.Background()
+	started := time.Date(2026, 12, 5, 19, 0, 0, 0, time.UTC)
+	mark := func(store *RDBLogStore) int64 {
+		var state FMLExportState
+		require.NoError(t, store.db.Where("name = ?", fmlExportStateName).First(&state).Error)
+		return state.ReservedSeq
+	}
+	count := func(store *RDBLogStore) int64 {
+		var rows int64
+		require.NoError(t, store.db.Model(&Log{}).Count(&rows).Error)
+		return rows
+	}
+
+	// Nothing left at all.
+	t.Setenv(FMLExportSeqFloorEnv, strconv.FormatInt(math.MaxInt64, 10))
+	full := newFMLExportStore(t, "exhausted.db")
+	require.Equal(t, int64(math.MaxInt64), mark(full))
+	require.ErrorIs(t, full.CreateIfNotExists(ctx, fmlLog("a", started)), errFMLExportSeqExhausted)
+	require.ErrorIs(t, full.BatchCreateIfNotExists(ctx, []*Log{fmlLog("b", started)}), errFMLExportSeqExhausted)
+	assert.Equal(t, int64(0), count(full), "no row is written")
+	assert.Equal(t, int64(math.MaxInt64), mark(full))
+
+	// Two left: a reservation block does not fit, so the mark stops at the maximum
+	// instead of going negative, and a batch of three is refused whole.
+	t.Setenv(FMLExportSeqFloorEnv, strconv.FormatInt(math.MaxInt64-2, 10))
+	nearly := newFMLExportStore(t, "nearly.db")
+	require.ErrorIs(t, nearly.BatchCreateIfNotExists(ctx, []*Log{fmlLog("a", started), fmlLog("b", started), fmlLog("c", started)}), errFMLExportSeqExhausted)
+	assert.Equal(t, int64(0), count(nearly))
+	require.NoError(t, nearly.BatchCreateIfNotExists(ctx, []*Log{fmlLog("d", started), fmlLog("e", started)}))
+	assert.Equal(t, int64(math.MaxInt64), mark(nearly))
+	rows, err := nearly.ListFMLRequestMetadata(ctx, math.MaxInt64-2, 10)
+	require.NoError(t, err)
+	require.Equal(t, []string{"d", "e"}, fmlIDs(rows))
+	assert.Equal(t, int64(math.MaxInt64), rows[1].Seq)
+	require.ErrorIs(t, nearly.CreateIfNotExists(ctx, fmlLog("f", started)), errFMLExportSeqExhausted)
 }
 
 // A batch larger than a reservation block is covered before any of it is written.

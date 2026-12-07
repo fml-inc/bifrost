@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -74,8 +76,9 @@ func (FMLExportState) TableName() string { return "fml_export_state" }
 // start above: the cursor of a reader that existed before the mark did. The rows such a
 // reader passed may have been deleted before the mark was first stored, and then nothing
 // in the store says how far it read. Set it to the reader's cursor for the first start of
-// a build that keeps the mark; it does nothing once the mark is past it, and can be left
-// set or removed.
+// a build that keeps the mark. The store records it when it opens, before any write, so
+// one start with it set is enough; it does nothing once the mark is past it, and can be
+// left set or removed. The gateway does not start with a value it cannot use.
 const FMLExportSeqFloorEnv = "BIFROST_FML_EXPORT_SEQ_FLOOR"
 
 // fmlExportSeqFloor reads FMLExportSeqFloorEnv. Unset is zero. A value that is not a
@@ -122,9 +125,16 @@ func adoptFMLExportSeqFromRows(db *gorm.DB) error {
 	return nil
 }
 
-// reserve stores a high-water mark that covers through, plus a block.
+// errFMLExportSeqExhausted reports that no number is left to hand out. It is returned
+// before anything is written: a number that wrapped would never reach a reader.
+var errFMLExportSeqExhausted = errors.New("fml_export_seq is exhausted: no sequence number above the current one can be represented")
+
+// reserve stores a high-water mark that covers through, plus a block where one fits.
 func (q *fmlExportSequencer) reserve(ctx context.Context, db *gorm.DB, through int64) error {
-	reserved := through + fmlExportSeqBlock
+	reserved := int64(math.MaxInt64)
+	if through <= math.MaxInt64-fmlExportSeqBlock {
+		reserved = through + fmlExportSeqBlock
+	}
 	if err := storeFMLExportMark(db.WithContext(ctx), reserved); err != nil {
 		return fmt.Errorf("store the fml_export_seq high-water mark: %w", err)
 	}
@@ -132,38 +142,67 @@ func (q *fmlExportSequencer) reserve(ctx context.Context, db *gorm.DB, through i
 	return nil
 }
 
+// start works out where the sequence resumes and stores it. The log store calls it when
+// it opens, before it serves or writes anything, so that what it learns is durable even
+// if the process exits without writing a log row: a floor given for one start is on record
+// for every later start, and a floor that cannot be used stops the gateway from starting.
+func (q *fmlExportSequencer) start(ctx context.Context, db *gorm.DB) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.prepare(ctx, db)
+}
+
+// prepare is start without the lock. write calls it too, for a store that was built
+// without going through its constructor.
+func (q *fmlExportSequencer) prepare(ctx context.Context, db *gorm.DB) error {
+	if q.ready {
+		return nil
+	}
+	db = db.WithContext(ctx)
+	// The migration creates the table. A store opened without migrations, as some
+	// tests build one, gets it here, so a missing table never costs a log write.
+	if !db.Migrator().HasTable(&FMLExportState{}) {
+		if err := db.Migrator().CreateTable(&FMLExportState{}); err != nil {
+			return fmt.Errorf("create fml_export_state: %w", err)
+		}
+	}
+	var stored FMLExportState
+	if err := db.Where("name = ?", fmlExportStateName).Limit(1).Find(&stored).Error; err != nil {
+		return fmt.Errorf("read the fml_export_seq high-water mark: %w", err)
+	}
+	// Rows written by a build that kept no mark can be above it.
+	var highest sql.NullInt64
+	if err := db.Model(&Log{}).Select("MAX(fml_export_seq)").Row().Scan(&highest); err != nil {
+		return fmt.Errorf("read highest fml_export_seq: %w", err)
+	}
+	floor, err := fmlExportSeqFloor()
+	if err != nil {
+		return err
+	}
+	last := max(stored.ReservedSeq, highest.Int64, floor)
+	if last > stored.ReservedSeq {
+		if err := storeFMLExportMark(db, last); err != nil {
+			return fmt.Errorf("store the fml_export_seq high-water mark: %w", err)
+		}
+	}
+	q.last = last
+	q.reserved = last
+	q.ready = true
+	return nil
+}
+
 // write runs fn while holding the sequencer. fn calls next once per row it writes; count is
 // how many times it will. Every number fn is expected to draw is covered by the stored mark
-// before fn runs, and nothing is written if the mark cannot be stored.
+// before fn runs, and nothing is written if the mark cannot be stored or the numbers do not
+// fit.
 func (q *fmlExportSequencer) write(ctx context.Context, db *gorm.DB, count int, fn func(next func() int64) error) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if !q.ready {
-		// The migration creates the table. A store opened without migrations, as some
-		// tests build one, gets it here, so a missing table never costs a log write.
-		if !db.WithContext(ctx).Migrator().HasTable(&FMLExportState{}) {
-			if err := db.WithContext(ctx).Migrator().CreateTable(&FMLExportState{}); err != nil {
-				return fmt.Errorf("create fml_export_state: %w", err)
-			}
-		}
-		var stored FMLExportState
-		err := db.WithContext(ctx).Where("name = ?", fmlExportStateName).Limit(1).Find(&stored).Error
-		if err != nil {
-			return fmt.Errorf("read the fml_export_seq high-water mark: %w", err)
-		}
-		// Rows written by a build that kept no mark can be above it.
-		var highest sql.NullInt64
-		row := db.WithContext(ctx).Model(&Log{}).Select("MAX(fml_export_seq)").Row()
-		if err := row.Scan(&highest); err != nil {
-			return fmt.Errorf("read highest fml_export_seq: %w", err)
-		}
-		floor, err := fmlExportSeqFloor()
-		if err != nil {
-			return err
-		}
-		q.reserved = stored.ReservedSeq
-		q.last = max(stored.ReservedSeq, highest.Int64, floor)
-		q.ready = true
+	if err := q.prepare(ctx, db); err != nil {
+		return err
+	}
+	if count < 0 || q.last > math.MaxInt64-int64(count) {
+		return errFMLExportSeqExhausted
 	}
 	if need := q.last + int64(count); need > q.reserved {
 		if err := q.reserve(ctx, db, need); err != nil {
@@ -171,10 +210,15 @@ func (q *fmlExportSequencer) write(ctx context.Context, db *gorm.DB, count int, 
 		}
 	}
 	// A caller that draws more than it declared still gets a covered number: the mark is
-	// extended first. If that fails the number is unique in this process but not
-	// recorded, and the write reports it.
+	// extended first. If that fails, or no number is left, the write reports it.
 	var uncovered error
 	err := fn(func() int64 {
+		if q.last == math.MaxInt64 {
+			if uncovered == nil {
+				uncovered = errFMLExportSeqExhausted
+			}
+			return q.last
+		}
 		if q.last >= q.reserved {
 			if err := q.reserve(ctx, db, q.last+1); err != nil && uncovered == nil {
 				uncovered = err

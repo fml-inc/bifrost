@@ -270,6 +270,13 @@ func newPostgresLogStore(ctx context.Context, config *PostgresConfig, logger sch
 	storehooks.PoolOpened(storehooks.RoleLogs, db)
 	refreshInterval := resolveMatViewRefreshInterval(config.MatViewRefreshInterval, logger)
 	d := &RDBLogStore{db: db, logger: logger, matViewMaintenanceDisabled: refreshInterval <= 0}
+	// Settle where the FML feed's sequence resumes before anything is written.
+	if err := d.fmlExport.start(ctx, db); err != nil {
+		if sqlDB, dbErr := db.DB(); dbErr == nil {
+			_ = sqlDB.Close()
+		}
+		return nil, err
+	}
 	d.maintenanceCtx, d.maintenanceCancel = context.WithCancel(context.Background())
 	d.matViewLimits = matViewSessionLimits{
 		tempFileLimit:     resolveMatViewTempFileLimit(config.MatViewRefreshTempFileLimit, logger),

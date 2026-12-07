@@ -44,6 +44,10 @@ func newSqliteLogStore(ctx context.Context, config *SQLiteConfig, logger schemas
 	if err := triggerMigrations(ctx, db, logger); err != nil {
 		return nil, err
 	}
+	// Settle where the FML feed's sequence resumes before anything is written.
+	if err := s.fmlExport.start(ctx, db); err != nil {
+		return nil, err
+	}
 
 	return s, nil
 }
