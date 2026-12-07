@@ -40,7 +40,12 @@ leave a gap of up to 1024 numbers, which a reader paging by `after` does not
 notice.
 
 The first start of a build that keeps this mark (`v2.8.0-fml.3`) records the
-highest number on the rows that still exist. It cannot know about rows that
+highest number on the rows that still exist. That is the only time the log rows
+are read for it; every later start goes by the stored mark. On Postgres that
+first start builds the `idx_logs_fml_export_seq` index before the read if it is
+not there yet, so a large log table makes the first start slower, not fail.
+Going back to a build that keeps no mark is not supported: it would number from
+the rows again. It cannot know about rows that
 were deleted earlier, so that one upgrade needs the reader's cursor, taken while
 nothing can move it:
 

@@ -6742,13 +6742,11 @@ func retentionAutovacuumMigration(ctx context.Context, logger schemas.Logger) *m
 // request-metadata feed's high-water mark (see fmlexport.go). The mark lives apart from the
 // log rows because those are deleted by retention and cleanup.
 //
-// The mark starts at the highest number on the rows that exist now. A store written by a
-// build that kept no mark has a reader that may already have passed that number, and the
-// cleanup that runs after startup can delete the row carrying it before the first new
-// write; read then, the rows would give a lower number and the next request would reuse
-// one the reader has passed. Migrations run before any cleanup, so it is recorded here.
-// Numbers whose rows were deleted before this migration cannot be recovered from the
-// rows; FMLExportSeqFloorEnv covers those.
+// The table starts empty. The store fills it when it opens, straight after migrations and
+// before any cleanup can delete a row (see fmlExportSequencer.start): reading the rows is
+// not done here because on Postgres the index that serves that read is built outside the
+// migration transaction, and a migration that scanned the log table could fail on every
+// start.
 func migrationCreateFMLExportState(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
 	migrationName := "fml_export_state_init"
 	logger.Info("[logstore] starting migration %s", migrationName)
@@ -6759,12 +6757,10 @@ func migrationCreateFMLExportState(ctx context.Context, db *gorm.DB, logger sche
 		ID: migrationName,
 		Migrate: func(tx *gorm.DB) error {
 			tx = tx.WithContext(ctx)
-			if !tx.Migrator().HasTable(&FMLExportState{}) {
-				if err := tx.Migrator().CreateTable(&FMLExportState{}); err != nil {
-					return err
-				}
+			if tx.Migrator().HasTable(&FMLExportState{}) {
+				return nil
 			}
-			return adoptFMLExportSeqFromRows(tx)
+			return tx.Migrator().CreateTable(&FMLExportState{})
 		},
 		Rollback: func(tx *gorm.DB) error {
 			return tx.WithContext(ctx).Migrator().DropTable(&FMLExportState{})

@@ -395,20 +395,23 @@ func TestFMLExportSequence_UpgradeRecordsTheHighestRowBeforeCleanupCanDeleteIt(t
 	require.Equal(t, []string{"next"}, fmlIDs(after), "the first request after the upgrade is delivered")
 }
 
-// The migration never lowers a mark that is already higher than the rows.
-func TestFMLExportSequence_AdoptingRowsDoesNotLowerTheMark(t *testing.T) {
+// Once a mark is stored, opening the store does not read the log rows again: the mark is
+// the record. This is what keeps a later start off the log table.
+func TestFMLExportSequence_AStoredMarkIsNotReadFromRowsAgain(t *testing.T) {
 	ctx := context.Background()
-	store := newFMLExportStore(t, "no-lower.db")
-	started := time.Date(2026, 12, 5, 19, 0, 0, 0, time.UTC)
-	require.NoError(t, store.CreateIfNotExists(ctx, fmlLog("a", started)))
-	var before FMLExportState
-	require.NoError(t, store.db.Where("name = ?", fmlExportStateName).First(&before).Error)
-	require.Greater(t, before.ReservedSeq, int64(1))
+	path := filepath.Join(t.TempDir(), "mark-only.db")
+	store, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: path}, testLogger{})
+	require.NoError(t, err)
+	var first FMLExportState
+	require.NoError(t, store.db.Where("name = ?", fmlExportStateName).First(&first).Error, "a new store gets its mark when it opens")
+	require.NoError(t, store.Close(ctx))
 
-	require.NoError(t, adoptFMLExportSeqFromRows(store.db))
-	var after FMLExportState
-	require.NoError(t, store.db.Where("name = ?", fmlExportStateName).First(&after).Error)
-	assert.Equal(t, before.ReservedSeq, after.ReservedSeq)
+	reopened, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: path}, testLogger{})
+	require.NoError(t, err)
+	reads := 0
+	probe := fmlExportSequencer{beforeRowRead: func(context.Context) error { reads++; return nil }}
+	require.NoError(t, probe.start(ctx, reopened.db))
+	assert.Zero(t, reads)
 }
 
 // Rows a reader passed can have been deleted before the mark was ever stored. Nothing in the
@@ -433,6 +436,8 @@ func TestFMLExportSequence_StartsAboveAConfiguredFloor(t *testing.T) {
 	old := fmlLog("old", started)
 	old.FMLExportSeq = &seq
 	require.NoError(t, seeded.db.Create(old).Error)
+	// A legacy store: rows, and no mark yet.
+	require.NoError(t, seeded.db.Where("name = ?", fmlExportStateName).Delete(&FMLExportState{}).Error)
 	require.NoError(t, seeded.Close(ctx))
 	lower, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: lowerPath}, testLogger{})
 	require.NoError(t, err)

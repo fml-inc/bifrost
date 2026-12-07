@@ -55,6 +55,9 @@ type fmlExportSequencer struct {
 	// reserved is the stored high-water mark: no number above it has been handed out.
 	reserved int64
 	ready    bool
+	// beforeRowRead runs before the one read of the log rows that a store without a
+	// mark needs. Postgres uses it to make sure the index that serves the read exists.
+	beforeRowRead func(ctx context.Context) error
 }
 
 // fmlExportSeqBlock is how far past the current need each reservation reaches.
@@ -112,8 +115,8 @@ func storeFMLExportMark(db *gorm.DB, reserved int64) error {
 
 // highestFMLExportSeqOnRows returns the highest number on the log rows, or zero when no
 // row carries one. The IS NOT NULL predicate changes nothing about the answer; it is what
-// lets the partial index idx_logs_fml_export_seq serve the query, so that opening the
-// store does not scan the retained log table.
+// lets the partial index idx_logs_fml_export_seq serve the query. It runs once in a
+// store's life, the first time a build that keeps the mark opens it.
 func highestFMLExportSeqOnRows(db *gorm.DB) (int64, error) {
 	var highest sql.NullInt64
 	row := db.Model(&Log{}).Where("fml_export_seq IS NOT NULL").Select("MAX(fml_export_seq)").Row()
@@ -121,26 +124,6 @@ func highestFMLExportSeqOnRows(db *gorm.DB) (int64, error) {
 		return 0, fmt.Errorf("read highest fml_export_seq: %w", err)
 	}
 	return highest.Int64, nil
-}
-
-// adoptFMLExportSeqFromRows raises the stored mark to the highest number on the log rows,
-// and never lowers it. The comparison is made here, not in SQL.
-func adoptFMLExportSeqFromRows(db *gorm.DB) error {
-	highest, err := highestFMLExportSeqOnRows(db)
-	if err != nil {
-		return err
-	}
-	var stored FMLExportState
-	if err := db.Where("name = ?", fmlExportStateName).Limit(1).Find(&stored).Error; err != nil {
-		return fmt.Errorf("read the fml_export_seq high-water mark: %w", err)
-	}
-	if highest <= stored.ReservedSeq {
-		return nil
-	}
-	if err := storeFMLExportMark(db, highest); err != nil {
-		return fmt.Errorf("store the fml_export_seq high-water mark: %w", err)
-	}
-	return nil
 }
 
 // errFMLExportSeqExhausted reports that no number is left to hand out. It is returned
@@ -161,9 +144,11 @@ func (q *fmlExportSequencer) reserve(ctx context.Context, db *gorm.DB, through i
 }
 
 // start works out where the sequence resumes and stores it. The log store calls it when
-// it opens, before it serves or writes anything, so that what it learns is durable even
-// if the process exits without writing a log row: a floor given for one start is on record
-// for every later start, and a floor that cannot be used stops the gateway from starting.
+// it opens, before it serves or writes anything and before any cleanup can delete a row,
+// so that what it learns is durable even if the process exits without writing a log row:
+// the highest number on a legacy store's rows and a floor given for one start are on
+// record for every later start, and a floor that cannot be used stops the gateway from
+// starting.
 func (q *fmlExportSequencer) start(ctx context.Context, db *gorm.DB) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -185,20 +170,31 @@ func (q *fmlExportSequencer) prepare(ctx context.Context, db *gorm.DB) error {
 		}
 	}
 	var stored FMLExportState
-	if err := db.Where("name = ?", fmlExportStateName).Limit(1).Find(&stored).Error; err != nil {
-		return fmt.Errorf("read the fml_export_seq high-water mark: %w", err)
-	}
-	// Rows written by a build that kept no mark can be above it.
-	highest, err := highestFMLExportSeqOnRows(db)
-	if err != nil {
-		return err
+	found := db.Where("name = ?", fmlExportStateName).Limit(1).Find(&stored)
+	if found.Error != nil {
+		return fmt.Errorf("read the fml_export_seq high-water mark: %w", found.Error)
 	}
 	floor, err := fmlExportSeqFloor()
 	if err != nil {
 		return err
 	}
-	last := max(stored.ReservedSeq, highest, floor)
-	if last > stored.ReservedSeq {
+	last := max(stored.ReservedSeq, floor)
+	if found.RowsAffected == 0 {
+		// No mark has ever been stored: this is a new store, or one written by a build
+		// that kept none, whose rows are then the only record. Read them once. Every
+		// later start finds the mark and does not touch the log table at all.
+		if q.beforeRowRead != nil {
+			if err := q.beforeRowRead(ctx); err != nil {
+				return err
+			}
+		}
+		highest, err := highestFMLExportSeqOnRows(db)
+		if err != nil {
+			return err
+		}
+		last = max(last, highest)
+	}
+	if found.RowsAffected == 0 || last > stored.ReservedSeq {
 		if err := storeFMLExportMark(db, last); err != nil {
 			return fmt.Errorf("store the fml_export_seq high-water mark: %w", err)
 		}
