@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -547,6 +548,50 @@ func TestFMLExportSequence_RefusesToWrapAround(t *testing.T) {
 	require.Equal(t, []string{"d", "e"}, fmlIDs(rows))
 	assert.Equal(t, int64(math.MaxInt64), rows[1].Seq)
 	require.ErrorIs(t, nearly.CreateIfNotExists(ctx, fmlLog("f", started)), errFMLExportSeqExhausted)
+}
+
+// The SQLite store commits with synchronous=NORMAL, which can lose a committed write with
+// the unsynced tail of the WAL. The mark must not be lost that way, so it is committed with
+// synchronous=FULL, and the connection goes back to NORMAL for ordinary log writes.
+func TestFMLExportSequence_TheMarkIsCommittedDurablyOnSQLite(t *testing.T) {
+	store := newFMLExportStore(t, "durable.db")
+	const normal, full = 1, 2
+	mode := func(db *gorm.DB) int {
+		var value int
+		require.NoError(t, db.Raw("PRAGMA synchronous").Scan(&value).Error)
+		return value
+	}
+	// One connection, so the mode seen afterwards is the mode of the connection used.
+	sqlDB, err := store.db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	require.Equal(t, normal, mode(store.db), "the store's ordinary mode")
+
+	during := 0
+	require.NoError(t, withSQLiteDurableCommit(store.db, func(tx *gorm.DB) error {
+		during = mode(tx)
+		return nil
+	}))
+	assert.Equal(t, full, during, "the mark is written with synchronous=FULL")
+	assert.Equal(t, normal, mode(store.db), "and the connection is put back")
+
+	// The mode is put back when the write fails, too.
+	require.Error(t, withSQLiteDurableCommit(store.db, func(*gorm.DB) error { return errors.New("no") }))
+	assert.Equal(t, normal, mode(store.db))
+
+	// storeFMLExportMark goes through it: a callback sees FULL while the row is written.
+	seen := 0
+	require.NoError(t, store.db.Callback().Create().Before("gorm:create").Register("fml:probe_sync", func(tx *gorm.DB) {
+		if tx.Statement.Table == "fml_export_state" {
+			var value int
+			if tx.Session(&gorm.Session{NewDB: true}).Raw("PRAGMA synchronous").Scan(&value).Error == nil {
+				seen = value
+			}
+		}
+	}))
+	require.NoError(t, storeFMLExportMark(store.db, 4096))
+	assert.Equal(t, full, seen)
+	assert.Equal(t, normal, mode(store.db))
 }
 
 // A batch larger than a reservation block is covered before any of it is written.

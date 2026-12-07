@@ -104,13 +104,48 @@ func fmlExportSeqFloor() (int64, error) {
 	return floor, nil
 }
 
-// storeFMLExportMark writes the mark. It is only ever called with a value above the one
-// stored, by the single writer that holds the sequencer or by the migration.
+// storeFMLExportMark writes the mark, and does not return until it would survive a crash.
+// It is only ever called with a value above the one stored, by the single writer that
+// holds the sequencer.
+//
+// The mark is the promise that no number at or below it is handed out again, so it has to
+// outlive a host crash or power loss. The SQLite store runs in WAL mode with
+// synchronous=NORMAL, where a committed transaction can still be lost with the unsynced
+// tail of the WAL: the store would reopen at an older mark and reuse numbers a reader has
+// passed. So this one write is committed with synchronous=FULL, on a connection held for
+// the purpose and set back afterwards. It happens once per reservation block, not per log
+// write. Postgres commits are durable as configured and need nothing here.
 func storeFMLExportMark(db *gorm.DB, reserved int64) error {
-	return db.Clauses(clause.OnConflict{
-		Columns:   []clause.Column{{Name: "name"}},
-		DoUpdates: clause.AssignmentColumns([]string{"reserved_seq"}),
-	}).Create(&FMLExportState{Name: fmlExportStateName, ReservedSeq: reserved}).Error
+	write := func(tx *gorm.DB) error {
+		return tx.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "name"}},
+			DoUpdates: clause.AssignmentColumns([]string{"reserved_seq"}),
+		}).Create(&FMLExportState{Name: fmlExportStateName, ReservedSeq: reserved}).Error
+	}
+	if db.Dialector.Name() != "sqlite" {
+		return write(db)
+	}
+	return withSQLiteDurableCommit(db, write)
+}
+
+// withSQLiteDurableCommit runs fn on one connection with synchronous=FULL, so that what fn
+// commits is synced to disk before it returns, then puts the connection back to the mode it
+// had. If the mode cannot be restored the connection stays at FULL: slower, never less safe.
+func withSQLiteDurableCommit(db *gorm.DB, fn func(tx *gorm.DB) error) error {
+	return db.Connection(func(conn *gorm.DB) error {
+		// Each statement gets a fresh session on the held connection; chaining on conn
+		// itself would carry one statement's clauses into the next.
+		tx := conn.Session(&gorm.Session{NewDB: true})
+		var previous int
+		if err := tx.Raw("PRAGMA synchronous").Scan(&previous).Error; err != nil {
+			return fmt.Errorf("read the SQLite synchronous mode: %w", err)
+		}
+		if err := tx.Exec("PRAGMA synchronous = FULL").Error; err != nil {
+			return fmt.Errorf("set SQLite synchronous=FULL: %w", err)
+		}
+		defer tx.Exec(fmt.Sprintf("PRAGMA synchronous = %d", previous))
+		return fn(tx)
+	})
 }
 
 // highestFMLExportSeqOnRows returns the highest number on the log rows, or zero when no

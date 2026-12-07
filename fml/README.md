@@ -57,7 +57,8 @@ number is never issued twice: the highest number that may have been issued is
 kept in its own one-row table, `fml_export_state`, because the log rows that
 carry the numbers are deleted by retention and cleanup. A restart can therefore
 leave a gap of up to 1024 numbers, which a reader paging by `after` does not
-notice.
+notice. On SQLite the mark is committed with `synchronous=FULL`, unlike ordinary
+log writes, so a host crash cannot roll it back.
 
 The first start of a build that keeps this mark (`v2.8.0-fml.3`) records the
 highest number on the rows that still exist. That is the only time the log rows
