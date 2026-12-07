@@ -270,6 +270,18 @@ func newPostgresLogStore(ctx context.Context, config *PostgresConfig, logger sch
 	storehooks.PoolOpened(storehooks.RoleLogs, db)
 	refreshInterval := resolveMatViewRefreshInterval(config.MatViewRefreshInterval, logger)
 	d := &RDBLogStore{db: db, logger: logger, matViewMaintenanceDisabled: refreshInterval <= 0}
+	// Settle where the FML feed's sequence resumes before anything is written. A store
+	// with no mark yet needs one read of the log rows; make sure the index that serves
+	// it exists first, so startup does not depend on a scan under the pool's timeout.
+	d.fmlExport.beforeRowRead = func(ctx context.Context) error {
+		return ensureFMLExportSeqIndex(ctx, db, logger)
+	}
+	if err := d.fmlExport.start(ctx, db); err != nil {
+		if sqlDB, dbErr := db.DB(); dbErr == nil {
+			_ = sqlDB.Close()
+		}
+		return nil, err
+	}
 	d.maintenanceCtx, d.maintenanceCancel = context.WithCancel(context.Background())
 	d.matViewLimits = matViewSessionLimits{
 		tempFileLimit:     resolveMatViewTempFileLimit(config.MatViewRefreshTempFileLimit, logger),
@@ -386,4 +398,60 @@ func buildBackgroundIndexes(ctx context.Context, db *gorm.DB, logger schemas.Log
 	} else {
 		logger.Info("logstore: performance indexes are ready")
 	}
+}
+
+// fmlExportSeqIndexName is the partial index over logs.fml_export_seq.
+const fmlExportSeqIndexName = "idx_logs_fml_export_seq"
+
+// ensureFMLExportSeqIndex builds the sequence index now if it is missing or invalid,
+// instead of leaving it to the background builder. On a store upgraded from before the
+// feed the column has just been added and the index does not exist yet; the first start
+// reads the highest sequence once, and without the index that read is a scan of the whole
+// log table that the pool's statement_timeout can cut on every attempt. The build runs
+// on its own connection with that timeout lifted, CONCURRENTLY, so it blocks no writer.
+// It is a no-op once the index is valid.
+func ensureFMLExportSeqIndex(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	var createSQL string
+	for _, idx := range performanceIndexes {
+		if idx.name == fmlExportSeqIndexName {
+			createSQL = idx.sql
+		}
+	}
+	if createSQL == "" {
+		return fmt.Errorf("no definition for index %s", fmlExportSeqIndexName)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		return err
+	}
+	conn, err := sqlDB.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire a connection for %s: %w", fmlExportSeqIndexName, err)
+	}
+	defer conn.Close()
+	valid, err := pgIndexValid(ctx, conn, "logs", fmlExportSeqIndexName)
+	if err != nil {
+		return err
+	}
+	if valid {
+		return nil
+	}
+	restore, err := postgresconn.DisableStatementTimeout(ctx, conn)
+	if err != nil {
+		return fmt.Errorf("lift statement_timeout to build %s: %w", fmlExportSeqIndexName, err)
+	}
+	defer func() {
+		if err := postgresconn.RestoreStatementTimeoutOrDiscard(ctx, conn, restore, matViewUnlockTimeout); err != nil {
+			logger.Warn(fmt.Sprintf("logstore: %s (connection discarded)", err))
+		}
+	}()
+	logger.Info("[logstore] building %s before reading the FML feed's highest sequence", fmlExportSeqIndexName)
+	// Drop any INVALID remnant left by an interrupted CONCURRENTLY build.
+	if err := pgDropIndexConcurrently(ctx, conn, fmlExportSeqIndexName); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, createSQL); err != nil {
+		return fmt.Errorf("failed to create index %s: %w", fmlExportSeqIndexName, err)
+	}
+	return nil
 }

@@ -52,7 +52,45 @@ There is also one change that exists only here, with no upstream pull request:
 
 The feed returns an explicit allowlist of metadata columns and no message
 content; a test asserts the exact set of fields on the wire. It pages by write
-order, so a row written late or updated later is still delivered. It assumes a
+order, so a row written late or updated later is still delivered. A sequence
+number is never issued twice: the highest number that may have been issued is
+kept in its own one-row table, `fml_export_state`, because the log rows that
+carry the numbers are deleted by retention and cleanup. A restart can therefore
+leave a gap of up to 1024 numbers, which a reader paging by `after` does not
+notice. The mark is committed durably whatever ordinary log writes use: with
+`synchronous=FULL` on SQLite and with `synchronous_commit` on for its
+transaction on Postgres, so a crash cannot roll it back.
+
+The first start of a build that keeps this mark (`v2.8.0-fml.3`) records the
+highest number on the rows that still exist. That is the only time the log rows
+are read for it; every later start goes by the stored mark. On Postgres that
+first start builds the `idx_logs_fml_export_seq` index before the read if it is
+not there yet, so a large log table makes the first start slower, not fail.
+Going back to a build that keeps no mark is not supported: it would number from
+the rows again. It cannot know about rows that
+were deleted earlier, so that one upgrade needs the reader's cursor, taken while
+nothing can move it:
+
+1. Stop the old gateway container. No new row can be written, and its cleanup
+   cannot delete one.
+2. Let the reader finish: wait for a copy to run and store nothing new, or
+   pause it. A cursor read while the old gateway is still serving can be
+   passed a moment later, and the floor would then be too low.
+3. Read the reader's stored cursor. If more than one reader is being kept, take
+   the highest.
+4. Start the new image with `BIFROST_FML_EXPORT_SEQ_FLOOR=<that cursor>`.
+
+The sequence then starts above everything the reader has passed. The log store
+records the floor when it opens, before any request is logged, so one start
+with it set is enough even if that process exits without logging anything. The
+variable does nothing once the mark is past it. The gateway does not start with
+a value that is not a non-negative integer, or with the variable set to nothing
+(a cursor that expanded to an empty string); the error names the variable. To
+run without a floor, leave the variable out entirely. If
+the sequence ever reaches the top of its range, log writes fail with an error
+instead of wrapping.
+
+It assumes a
 single gateway process writes the log store, and rows written before the column
 existed are not part of it. ClickHouse log stores are not supported.
 
