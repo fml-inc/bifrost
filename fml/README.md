@@ -86,8 +86,11 @@ gh repo sync fml-inc/bifrost --branch dev
 
 The mirrors are not protected, which is what lets this fast-forward them. The
 sync is manual: nothing in the fork runs it on a schedule. GitHub Actions are
-enabled here, so upstream's own workflows run on pull requests in the fork; they
-are not required by the `fml/release` ruleset.
+turned off for the fork (repository settings, Actions, "Disable actions"), so
+upstream's own workflows do not run here: they expect upstream's runners and
+either fail to start or stay queued. The `fml/release` ruleset requires no
+status checks. Confirm the current setting with
+`gh api repos/fml-inc/bifrost/actions/permissions`.
 
 ## Move to a new upstream release
 
