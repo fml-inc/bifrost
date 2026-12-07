@@ -7,13 +7,33 @@ merged yet.
 
 ## Branches
 
-| Branch        | Contents                                                                 |
-| ------------- | ------------------------------------------------------------------------ |
-| `main`, `dev` | Untouched mirrors of upstream. Never commit to them.                     |
-| `fml/release` | An upstream release tag plus the patches below, and this `fml/` folder. |
+| Branch        | Contents                                                                                     |
+| ------------- | -------------------------------------------------------------------------------------------- |
+| `fml/release` | The default branch: an upstream release tag plus the patches below, and this `fml/` folder. |
+| `main`, `dev` | Untouched mirrors of upstream. Never commit to them.                                         |
+
+`fml/release` is the default branch so that the organization's branch
+protection, which follows the default branch, covers the code the gateway runs
+and leaves the mirrors free to be synced.
 
 Upstream pull requests are opened from a personal fork, not from here, so this
 repository carries nothing that is not either upstream or listed below.
+
+## Changing `fml/release`
+
+Every change lands through a pull request in this repository. The branch cannot
+be pushed to directly, force-pushed or deleted; a pull request needs one
+approval and is squash-merged.
+
+`gh` treats a fork's parent as the default target, so name this repository
+explicitly or the pull request opens against `maximhq/bifrost`:
+
+```bash
+gh pr create --repo fml-inc/bifrost --base fml/release
+```
+
+A change to the gateway's behavior is not live until an image is built from the
+merged branch and the Terraform pin is moved to it (see Build).
 
 ## Patches carried
 
@@ -64,18 +84,41 @@ gh repo sync fml-inc/bifrost --branch main
 gh repo sync fml-inc/bifrost --branch dev
 ```
 
-There is no scheduled job for this: GitHub Actions are left off in the fork so
-that upstream's own workflows do not run here.
+The mirrors are not protected, which is what lets this fast-forward them. There
+is no scheduled job for it: GitHub Actions are left off in the fork so that
+upstream's own workflows do not run here.
 
 ## Move to a new upstream release
 
+`fml/release` cannot be rebased onto the new tag, because it cannot be
+force-pushed, and a pull request into it is squashed. So the new state is built
+on the side and then proposed as one commit that replaces the branch's contents.
+
 1. Sync the mirrors and fetch the new `transports/v<release>` tag.
-2. Create the new branch state from that tag and re-apply each remaining patch
-   (`gh pr diff <number> --repo maximhq/bifrost | git apply --3way`, excluding
-   the changelog and harness files).
+2. Build the new state on a scratch branch cut from that tag: re-apply each
+   remaining upstream patch (`gh pr diff <number> --repo maximhq/bifrost | git
+   apply --3way`, excluding the changelog and harness files), then bring over
+   the FML-only change and this `fml/` folder from `fml/release`.
 3. Run the Go tests for the packages the patches touch, with a Go workspace
    over `core`, `framework`, `transports` and every plugin so local sources are
    used.
-4. Bump `_VERSION`, build, and verify the image against a keyless gateway
+4. Cut a branch from `fml/release`, make its contents identical to the scratch
+   branch, and open a pull request with it:
+
+   ```bash
+   git switch -c fml/upgrade-<release> fml/fml/release
+   git restore --source=<scratch branch> --staged --worktree .
+   git commit -m "Move to upstream transports/v<release>"
+   ```
+
+   The diff is everything upstream changed between the two releases, plus any
+   change to the patches. Update the base tag and the tables in this file in
+   the same pull request.
+5. Bump `_VERSION`, build, and verify the image against a keyless gateway
    before changing the Terraform pin: a subscription request through Claude
-   Code and through Codex, and a log row with `provider_response_id` set.
+   Code and through Codex, a log row with `provider_response_id` set, and a
+   page from the request-metadata feed.
+
+Because the merge is a squash, `fml/release` does not have the new tag as an
+ancestor afterwards. Do not try to `git merge` an upstream tag into it; always
+build from the tag as above.
