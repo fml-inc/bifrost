@@ -101,8 +101,16 @@ on the side and then proposed as one commit that replaces the branch's contents.
 The commands assume a plain clone of `fml-inc/bifrost`, where the fork is the
 remote `origin`.
 
-1. Sync the mirrors, then `git fetch origin` so that `origin/fml/release` and
-   the new `transports/v<release>` tag are current.
+1. Sync the mirrors, then fetch the release branch from the fork and the new
+   tag from upstream. The mirror sync moves branches only, so the fork may not
+   have the tag:
+
+   ```bash
+   git fetch origin
+   git fetch https://github.com/maximhq/bifrost.git \
+     refs/tags/transports/v<release>:refs/tags/transports/v<release>
+   git rev-parse --verify transports/v<release>^{commit}
+   ```
 2. Build the new state on a scratch branch cut from that tag: re-apply each
    remaining upstream patch (`gh pr diff <number> --repo maximhq/bifrost | git
    apply --3way`, excluding the changelog and harness files), then bring over
