@@ -1,0 +1,280 @@
+package logstore
+
+import (
+	"context"
+	"encoding/json"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+const fmlContentSentinel = "SENTINEL-MESSAGE-CONTENT"
+
+func newFMLExportStore(t *testing.T, name string) *RDBLogStore {
+	t.Helper()
+	store, err := newSqliteLogStore(context.Background(), &SQLiteConfig{Path: filepath.Join(t.TempDir(), name)}, testLogger{})
+	require.NoError(t, err)
+	return store
+}
+
+func fmlLog(id string, startedAt time.Time) *Log {
+	key := "fml-user-user_1"
+	session := "session-1"
+	response := "msg_" + id
+	latency := 1234.5
+	cost := 0.01
+	return &Log{
+		ID:                    id,
+		Timestamp:             startedAt,
+		CreatedAt:             startedAt,
+		Object:                "responses_stream",
+		Provider:              "anthropic",
+		Model:                 "claude-haiku-4-5",
+		Status:                "success",
+		Stream:                true,
+		VirtualKeyName:        &key,
+		SessionID:             &session,
+		ProviderResponseID:    &response,
+		Latency:               &latency,
+		Cost:                  &cost,
+		PromptTokens:          100,
+		CompletionTokens:      20,
+		CachedReadTokens:      60,
+		TokenUsage:            `{"prompt_tokens":100,"prompt_tokens_details":{"cached_read_tokens":60,"cached_write_tokens":30},"completion_tokens":20,"completion_tokens_details":{"reasoning_tokens":7}}`,
+		InputHistory:          `[{"role":"user","content":"` + fmlContentSentinel + `"}]`,
+		ResponsesInputHistory: `[{"role":"user","content":"` + fmlContentSentinel + `"}]`,
+		OutputMessage:         `{"role":"assistant","content":"` + fmlContentSentinel + `"}`,
+		ResponsesOutput:       `[{"content":"` + fmlContentSentinel + `"}]`,
+		ContentSummary:        fmlContentSentinel,
+		RawRequest:            fmlContentSentinel,
+		RawResponse:           fmlContentSentinel,
+	}
+}
+
+func fmlIDs(rows []FMLRequestMetadata) []string {
+	ids := make([]string, 0, len(rows))
+	for _, row := range rows {
+		ids = append(ids, row.ID)
+	}
+	return ids
+}
+
+func TestFMLExportSeqMigration(t *testing.T) {
+	store := newFMLExportStore(t, "migration.db")
+	assert.True(t, store.db.Migrator().HasColumn(&Log{}, "fml_export_seq"), "the migration adds the column")
+	assert.True(t, store.db.Migrator().HasIndex(&Log{}, "idx_logs_fml_export_seq"), "the migration adds the index")
+	require.NoError(t, migrationAddFMLExportSeqColumn(context.Background(), store.db, testLogger{}), "the migration is idempotent")
+}
+
+// A log row is written when its request finishes but carries the time the request started. A
+// reader paging by that timestamp steps past a long request that finishes late; the feed must
+// still deliver it.
+func TestFMLRequestMetadata_DeliversARequestThatFinishesLate(t *testing.T) {
+	ctx := context.Background()
+	store := newFMLExportStore(t, "late.db")
+	base := time.Date(2026, 12, 5, 19, 0, 0, 0, time.UTC)
+
+	// A short request that started at 19:04 finishes, and is written, first.
+	require.NoError(t, store.BatchCreateIfNotExists(ctx, []*Log{fmlLog("short", base.Add(4*time.Minute))}))
+	first, err := store.ListFMLRequestMetadata(ctx, 0, 10)
+	require.NoError(t, err)
+	require.Equal(t, []string{"short"}, fmlIDs(first))
+	cursor := first[0].Seq
+
+	// The stream that started at 19:00 only finishes now. Its timestamp is older than
+	// everything the reader has already consumed.
+	require.NoError(t, store.BatchCreateIfNotExists(ctx, []*Log{fmlLog("long", base)}))
+	next, err := store.ListFMLRequestMetadata(ctx, cursor, 10)
+	require.NoError(t, err)
+	require.Equal(t, []string{"long"}, fmlIDs(next), "the late row arrives after the cursor")
+	assert.True(t, next[0].Timestamp.Before(first[0].Timestamp), "even though it started earlier")
+	assert.Greater(t, next[0].Seq, cursor)
+}
+
+// A row first written unfinished reappears, complete, when it is updated.
+func TestFMLRequestMetadata_RedeliversAnUpdatedRow(t *testing.T) {
+	ctx := context.Background()
+	store := newFMLExportStore(t, "update.db")
+	started := time.Date(2026, 12, 5, 19, 0, 0, 0, time.UTC)
+
+	partial := fmlLog("request", started)
+	partial.Status = "processing"
+	partial.CompletionTokens = 0
+	require.NoError(t, store.CreateIfNotExists(ctx, partial))
+	require.NoError(t, store.CreateIfNotExists(ctx, fmlLog("other", started.Add(time.Minute))))
+
+	first, err := store.ListFMLRequestMetadata(ctx, 0, 10)
+	require.NoError(t, err)
+	require.Equal(t, []string{"request", "other"}, fmlIDs(first))
+	assert.Equal(t, "processing", first[0].Status)
+	cursor := first[1].Seq
+
+	require.NoError(t, store.Update(ctx, "request", map[string]any{"status": "success", "completion_tokens": 20}))
+	afterUpdate, err := store.ListFMLRequestMetadata(ctx, cursor, 10)
+	require.NoError(t, err)
+	require.Equal(t, []string{"request"}, fmlIDs(afterUpdate))
+	assert.Equal(t, "success", afterUpdate[0].Status)
+	assert.Equal(t, 20, afterUpdate[0].CompletionTokens)
+
+	// The batch update path moves the row too.
+	cursor = afterUpdate[0].Seq
+	require.NoError(t, store.BatchUpdate(ctx, []*Log{{ID: "other", Status: "error"}}))
+	afterBatch, err := store.ListFMLRequestMetadata(ctx, cursor, 10)
+	require.NoError(t, err)
+	require.Equal(t, []string{"other"}, fmlIDs(afterBatch))
+	assert.Equal(t, "error", afterBatch[0].Status)
+
+	assert.ErrorIs(t, store.Update(ctx, "missing", map[string]any{"status": "success"}), ErrNotFound)
+}
+
+// The feed is the one log route published outside the gateway, so nothing a user or model
+// wrote may appear in it.
+func TestFMLRequestMetadata_CarriesNoMessageContent(t *testing.T) {
+	ctx := context.Background()
+	store := newFMLExportStore(t, "content.db")
+	require.NoError(t, store.CreateIfNotExists(ctx, fmlLog("request", time.Date(2026, 12, 5, 19, 0, 0, 0, time.UTC))))
+
+	var stored Log
+	require.NoError(t, store.db.First(&stored, "id = ?", "request").Error)
+	require.Contains(t, stored.ContentSummary, fmlContentSentinel, "the row does hold content")
+
+	rows, err := store.ListFMLRequestMetadata(ctx, 0, 10)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	wire, err := json.Marshal(rows)
+	require.NoError(t, err)
+	assert.NotContains(t, string(wire), fmlContentSentinel)
+
+	var fields []map[string]any
+	require.NoError(t, json.Unmarshal(wire, &fields))
+	keys := make([]string, 0, len(fields[0]))
+	for key := range fields[0] {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	assert.Equal(t, []string{
+		"cached_read_tokens", "cached_write_tokens", "completion_tokens", "cost", "id", "latency",
+		"model", "number_of_retries", "object", "prompt_tokens", "provider", "provider_response_id",
+		"reasoning_tokens", "seq", "session_id", "status", "stream", "timestamp", "virtual_key_name",
+	}, keys, "exactly the allowlisted metadata fields")
+	for _, column := range fmlRequestMetadataColumns {
+		for _, content := range []string{"history", "output", "summary", "raw_", "message", "content", "params", "tools"} {
+			assert.False(t, strings.Contains(column, content), "content column %q is in the allowlist", column)
+		}
+	}
+
+	row := rows[0]
+	assert.Equal(t, "msg_request", *row.ProviderResponseID)
+	assert.Equal(t, "fml-user-user_1", *row.VirtualKeyName)
+	assert.Equal(t, 100, row.PromptTokens)
+	assert.Equal(t, 60, row.CachedReadTokens)
+	assert.Equal(t, int64(30), *row.CachedWriteTokens)
+	assert.Equal(t, int64(7), *row.ReasoningTokens)
+}
+
+func TestFMLRequestMetadata_ReadsEitherCacheWriteSpellingAndToleratesBadUsage(t *testing.T) {
+	ctx := context.Background()
+	store := newFMLExportStore(t, "usage.db")
+	started := time.Date(2026, 12, 5, 19, 0, 0, 0, time.UTC)
+
+	openai := fmlLog("openai", started)
+	openai.TokenUsage = `{"prompt_tokens_details":{"cache_write_tokens":0},"completion_tokens_details":{}}`
+	broken := fmlLog("broken", started)
+	broken.TokenUsage = `{not json`
+	empty := fmlLog("empty", started)
+	empty.TokenUsage = ""
+	require.NoError(t, store.BatchCreateIfNotExists(ctx, []*Log{openai, broken, empty}))
+
+	rows, err := store.ListFMLRequestMetadata(ctx, 0, 10)
+	require.NoError(t, err)
+	require.Equal(t, []string{"openai", "broken", "empty"}, fmlIDs(rows))
+	require.NotNil(t, rows[0].CachedWriteTokens)
+	assert.Equal(t, int64(0), *rows[0].CachedWriteTokens)
+	assert.Nil(t, rows[0].ReasoningTokens)
+	assert.Nil(t, rows[1].CachedWriteTokens, "an unreadable usage record costs the detail, not the row")
+	assert.Nil(t, rows[2].CachedWriteTokens)
+}
+
+func TestFMLRequestMetadata_PagesInWriteOrderAndBoundsThePage(t *testing.T) {
+	ctx := context.Background()
+	store := newFMLExportStore(t, "paging.db")
+	started := time.Date(2026, 12, 5, 19, 0, 0, 0, time.UTC)
+	// Written newest-first, so write order is the reverse of timestamp order.
+	entries := []*Log{fmlLog("c", started.Add(2*time.Minute)), fmlLog("b", started.Add(time.Minute)), fmlLog("a", started)}
+	require.NoError(t, store.BatchCreateIfNotExists(ctx, entries))
+
+	page, err := store.ListFMLRequestMetadata(ctx, 0, 2)
+	require.NoError(t, err)
+	require.Equal(t, []string{"c", "b"}, fmlIDs(page))
+	rest, err := store.ListFMLRequestMetadata(ctx, page[1].Seq, 2)
+	require.NoError(t, err)
+	require.Equal(t, []string{"a"}, fmlIDs(rest))
+	none, err := store.ListFMLRequestMetadata(ctx, rest[0].Seq, 2)
+	require.NoError(t, err)
+	assert.Empty(t, none)
+
+	all, err := store.ListFMLRequestMetadata(ctx, 0, 0)
+	require.NoError(t, err)
+	assert.Len(t, all, 3, "a non-positive limit falls back to the maximum page")
+}
+
+// A restarted gateway continues the sequence instead of reusing numbers a reader has passed.
+func TestFMLExportSequence_ContinuesAfterRestartAndIgnoresUnsequencedRows(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "restart.db")
+	started := time.Date(2026, 12, 5, 19, 0, 0, 0, time.UTC)
+
+	store, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: path}, testLogger{})
+	require.NoError(t, err)
+	// A row from before the column existed has no sequence.
+	legacy := fmlLog("legacy", started)
+	require.NoError(t, store.db.Omit("fml_export_seq").Create(legacy).Error)
+	require.NoError(t, store.CreateIfNotExists(ctx, fmlLog("first", started)))
+	before, err := store.ListFMLRequestMetadata(ctx, 0, 10)
+	require.NoError(t, err)
+	require.Equal(t, []string{"first"}, fmlIDs(before), "an unsequenced row is not part of the feed")
+	require.NoError(t, store.Close(ctx))
+
+	reopened, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: path}, testLogger{})
+	require.NoError(t, err)
+	require.NoError(t, reopened.CreateIfNotExists(ctx, fmlLog("second", started)))
+	after, err := reopened.ListFMLRequestMetadata(ctx, before[0].Seq, 10)
+	require.NoError(t, err)
+	require.Equal(t, []string{"second"}, fmlIDs(after))
+	assert.Greater(t, after[0].Seq, before[0].Seq)
+}
+
+// Concurrent writers must commit in sequence order, or a reader could pass a number that is
+// committed afterwards.
+func TestFMLExportSequence_IsGapFreeAndUniqueUnderConcurrentWrites(t *testing.T) {
+	ctx := context.Background()
+	store := newFMLExportStore(t, "concurrent.db")
+	started := time.Date(2026, 12, 5, 19, 0, 0, 0, time.UTC)
+
+	const writers, perWriter = 8, 10
+	var wg sync.WaitGroup
+	for w := 0; w < writers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < perWriter; i++ {
+				id := string(rune('a'+w)) + "-" + string(rune('0'+i))
+				assert.NoError(t, store.CreateIfNotExists(ctx, fmlLog(id, started)))
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	rows, err := store.ListFMLRequestMetadata(ctx, 0, MaxFMLRequestMetadataPage)
+	require.NoError(t, err)
+	require.Len(t, rows, writers*perWriter)
+	for index, row := range rows {
+		assert.Equal(t, int64(index+1), row.Seq)
+	}
+}

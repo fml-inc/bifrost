@@ -360,6 +360,7 @@ var logstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"logs_tune_retention_autovacuum"}, run: migrationTuneRetentionAutovacuum},
 	{IDs: []string{"relay_logs_add_job_debug_widen_job_status"}, run: migrationRelayLogJobColumns},
 	{IDs: []string{"logs_add_provider_response_id_column"}, run: migrationAddProviderResponseIDColumn},
+	{IDs: []string{"logs_add_fml_export_seq_column"}, run: migrationAddFMLExportSeqColumn},
 }
 
 // areThereAnyPendingMigrations returns true if there are any pending migrations to be applied.
@@ -3042,6 +3043,12 @@ var performanceIndexes = []performanceIndexDef{
 		sql:  "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_logs_provider_response_id ON logs(provider_response_id) WHERE provider_response_id IS NOT NULL",
 	},
 	{
+		table: "logs",
+		// Pages the FML request-metadata feed in write order.
+		name: "idx_logs_fml_export_seq",
+		sql:  "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_logs_fml_export_seq ON logs(fml_export_seq) WHERE fml_export_seq IS NOT NULL",
+	},
+	{
 		table: "mcp_tool_logs",
 		name:  "idx_mcp_logs_session_id",
 		sql:   "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_mcp_logs_session_id ON mcp_tool_logs(session_id) WHERE session_id IS NOT NULL",
@@ -5382,6 +5389,53 @@ func providerResponseIDColumnMigration(ctx context.Context, logger schemas.Logge
 			return dropColumnIfExists(tx, logger, &Log{}, "provider_response_id")
 		},
 	}
+}
+
+// migrationAddFMLExportSeqColumn adds fml_export_seq to the logs table: the write-order
+// cursor of the FML request-metadata feed (see fmlexport.go). The store assigns it in
+// application code on each insert and update; the database only stores the number.
+//
+// There is no backfill: rows written before this migration keep a NULL sequence and are
+// not part of the feed. As logs_add_provider_response_id does, Postgres takes its index
+// from performanceIndexes and other dialects create it here.
+func migrationAddFMLExportSeqColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "logs_add_fml_export_seq_column"
+	const indexName = "idx_logs_fml_export_seq"
+	logger.Info("[logstore] starting migration %s", migrationName)
+	defer logger.Info("[logstore] finished migration %s", migrationName)
+	opts := *migrator.DefaultOptions
+	opts.UseTransaction = true
+	m := migrator.New(db, &opts, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			// logs is the hottest table: bound the wait so the ALTER cannot queue
+			// behind a long read and hold up every statement that follows it.
+			if err := boundDDLLockWait(tx); err != nil {
+				return err
+			}
+			if err := addColumnIfNotExists(tx, logger, &Log{}, "fml_export_seq"); err != nil {
+				return fmt.Errorf("failed to add fml_export_seq column: %w", err)
+			}
+			if tx.Dialector.Name() != "postgres" && !tx.Migrator().HasIndex(&Log{}, indexName) {
+				if err := tx.Migrator().CreateIndex(&Log{}, indexName); err != nil {
+					return fmt.Errorf("create %s index: %w", indexName, err)
+				}
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := boundDDLLockWait(tx); err != nil {
+				return err
+			}
+			return dropColumnIfExists(tx, logger, &Log{}, "fml_export_seq")
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error while adding fml_export_seq column: %s", err.Error())
+	}
+	return nil
 }
 
 // migrationAddVideoEditInputColumn adds the video_edit_input column to the logs table.

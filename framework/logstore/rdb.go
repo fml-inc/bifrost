@@ -109,8 +109,10 @@ var nonTerminalLogStatuses = []string{"processing"}
 
 // RDBLogStore represents a log store that uses a SQLite database.
 type RDBLogStore struct {
-	db            *gorm.DB
-	logger        schemas.Logger
+	db     *gorm.DB
+	logger schemas.Logger
+	// fmlExport orders log writes for the FML request-metadata feed (see fmlexport.go).
+	fmlExport     fmlExportSequencer
 	matViewsReady atomic.Bool
 	// matViewMaintenanceDisabled records that matview_refresh_interval resolved
 	// to disabled, so the self-heal path must not recreate the views either.
@@ -893,7 +895,11 @@ func (s *RDBLogStore) Create(ctx context.Context, entry *Log) error {
 	if s.db.Dialector.Name() == "postgres" {
 		db = db.Omit("inc_number")
 	}
-	return db.Create(entry).Error
+	return s.fmlExport.write(ctx, s.db, func(next func() int64) error {
+		seq := next()
+		entry.FMLExportSeq = &seq
+		return db.Create(entry).Error
+	})
 }
 
 // CreateIfNotExists inserts a new log entry only if it doesn't already exist.
@@ -906,10 +912,14 @@ func (s *RDBLogStore) CreateIfNotExists(ctx context.Context, entry *Log) error {
 	if s.db.Dialector.Name() == "postgres" {
 		db = db.Omit("inc_number")
 	}
-	return db.Clauses(clause.OnConflict{
-		Columns:   []clause.Column{{Name: "id"}},
-		DoNothing: true,
-	}).Create(entry).Error
+	return s.fmlExport.write(ctx, s.db, func(next func() int64) error {
+		seq := next()
+		entry.FMLExportSeq = &seq
+		return db.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "id"}},
+			DoNothing: true,
+		}).Create(entry).Error
+	})
 }
 
 // maxInsertBindParams caps the bind parameters of one multi-row INSERT. SQLite
@@ -942,10 +952,18 @@ func (s *RDBLogStore) BatchCreateIfNotExists(ctx context.Context, entries []*Log
 		db = db.Omit("inc_number")
 	}
 	batchSize, _ := insertBatchSize(s.db, &Log{})
-	return db.Clauses(clause.OnConflict{
-		Columns:   []clause.Column{{Name: "id"}},
-		DoNothing: true,
-	}).CreateInBatches(&entries, batchSize).Error
+	return s.fmlExport.write(ctx, s.db, func(next func() int64) error {
+		for _, entry := range entries {
+			if entry != nil {
+				seq := next()
+				entry.FMLExportSeq = &seq
+			}
+		}
+		return db.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "id"}},
+			DoNothing: true,
+		}).CreateInBatches(&entries, batchSize).Error
+	})
 }
 
 // Ping checks if the database is reachable.
@@ -960,14 +978,20 @@ func (s *RDBLogStore) Update(ctx context.Context, id string, entry any) error {
 		return err
 	}
 
-	tx := s.db.WithContext(ctx).Model(&Log{}).Where("id = ?", id).Updates(serializedEntry)
-	if tx.Error != nil {
-		return tx.Error
-	}
-	if tx.RowsAffected == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return s.fmlExport.write(ctx, s.db, func(next func() int64) error {
+		// The update and its new sequence commit together, so the feed never
+		// shows the changed row under its old position.
+		return s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
+			tx := db.Model(&Log{}).Where("id = ?", id).Updates(serializedEntry)
+			if tx.Error != nil {
+				return tx.Error
+			}
+			if tx.RowsAffected == 0 {
+				return ErrNotFound
+			}
+			return db.Model(&Log{}).Where("id = ?", id).UpdateColumn("fml_export_seq", next()).Error
+		})
+	})
 }
 
 // BatchUpdate applies partial updates to multiple existing log rows in a single
@@ -985,6 +1009,12 @@ func (s *RDBLogStore) BatchUpdate(ctx context.Context, entries []*Log) error {
 	if len(entries) == 0 {
 		return nil
 	}
+	return s.fmlExport.write(ctx, s.db, func(next func() int64) error {
+		return s.batchUpdate(ctx, entries, next)
+	})
+}
+
+func (s *RDBLogStore) batchUpdate(ctx context.Context, entries []*Log, next func() int64) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		for _, entry := range entries {
 			if entry == nil || entry.ID == "" {
@@ -992,6 +1022,9 @@ func (s *RDBLogStore) BatchUpdate(ctx context.Context, entries []*Log) error {
 			}
 			serialized, err := serializeLogUpdateEntry(entry)
 			if err != nil {
+				return err
+			}
+			if err := tx.Model(&Log{}).Where("id = ?", entry.ID).UpdateColumn("fml_export_seq", next()).Error; err != nil {
 				return err
 			}
 			// content_summary is omitted: SerializeFields regenerates it from the

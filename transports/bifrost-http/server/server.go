@@ -3384,6 +3384,11 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, callbacks Ser
 	if routingHandler != nil {
 		routingHandler.RegisterRoutes(s.Router, middlewares...)
 	}
+	// FML's metadata-only request feed. Registered independently of the dashboard's log
+	// handler: it reads the log store directly and returns no message content.
+	if fmlFeed := handlers.NewFMLRequestMetadataHandler(s.Config.LogsStore); fmlFeed != nil {
+		fmlFeed.RegisterRoutes(s.Router, middlewares...)
+	}
 	if loggingHandler != nil {
 		loggingHandler.RegisterRoutes(s.Router, middlewares...)
 		if s.RelaysHandler != nil {

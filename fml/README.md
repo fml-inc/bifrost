@@ -24,6 +24,18 @@ Based on upstream tag `transports/v2.8.0`.
 | [#10492](https://github.com/maximhq/bifrost/pull/10492)      | `provider_response_id` on log rows                                            | The key that joins a gateway log row to a harness transcript  |
 | [#10491](https://github.com/maximhq/bifrost/pull/10491)      | `agent_correlation_id` falls back to Claude Code's `x-claude-code-agent-id` | Separates a subagent's requests from its parent session's     |
 
+There is also one change that exists only here, with no upstream pull request:
+
+| Change                        | What it adds                                                                                                                                                                                         | Why FML needs it                                                                                                             |
+| ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| FML request-metadata feed     | `GET /api/fml/request-metadata?after=<seq>&limit=<n>`, and a `fml_export_seq` column on `logs` that the log store assigns, in application code, on every insert and update (`framework/logstore/fmlexport.go`) | FML copies request metadata out of the gateway. The dashboard's `/api/logs` returns message content and can only be paged by start time, which skips a request that finishes late. |
+
+The feed returns an explicit allowlist of metadata columns and no message
+content; a test asserts the exact set of fields on the wire. It pages by write
+order, so a row written late or updated later is still delivered. It assumes a
+single gateway process writes the log store, and rows written before the column
+existed are not part of it. ClickHouse log stores are not supported.
+
 Each patch is the pull request's diff applied to the release tag. The
 changelog and `tests/e2e/api/collections/provider-harness.json` hunks are left
 out: they conflict on every upstream merge and do not affect the build.
