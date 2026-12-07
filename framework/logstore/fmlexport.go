@@ -105,21 +105,34 @@ func storeFMLExportMark(db *gorm.DB, reserved int64) error {
 	}).Create(&FMLExportState{Name: fmlExportStateName, ReservedSeq: reserved}).Error
 }
 
+// highestFMLExportSeqOnRows returns the highest number on the log rows, or zero when no
+// row carries one. The IS NOT NULL predicate changes nothing about the answer; it is what
+// lets the partial index idx_logs_fml_export_seq serve the query, so that opening the
+// store does not scan the retained log table.
+func highestFMLExportSeqOnRows(db *gorm.DB) (int64, error) {
+	var highest sql.NullInt64
+	row := db.Model(&Log{}).Where("fml_export_seq IS NOT NULL").Select("MAX(fml_export_seq)").Row()
+	if err := row.Scan(&highest); err != nil {
+		return 0, fmt.Errorf("read highest fml_export_seq: %w", err)
+	}
+	return highest.Int64, nil
+}
+
 // adoptFMLExportSeqFromRows raises the stored mark to the highest number on the log rows,
 // and never lowers it. The comparison is made here, not in SQL.
 func adoptFMLExportSeqFromRows(db *gorm.DB) error {
-	var highest sql.NullInt64
-	if err := db.Model(&Log{}).Select("MAX(fml_export_seq)").Row().Scan(&highest); err != nil {
-		return fmt.Errorf("read highest fml_export_seq: %w", err)
+	highest, err := highestFMLExportSeqOnRows(db)
+	if err != nil {
+		return err
 	}
 	var stored FMLExportState
 	if err := db.Where("name = ?", fmlExportStateName).Limit(1).Find(&stored).Error; err != nil {
 		return fmt.Errorf("read the fml_export_seq high-water mark: %w", err)
 	}
-	if highest.Int64 <= stored.ReservedSeq {
+	if highest <= stored.ReservedSeq {
 		return nil
 	}
-	if err := storeFMLExportMark(db, highest.Int64); err != nil {
+	if err := storeFMLExportMark(db, highest); err != nil {
 		return fmt.Errorf("store the fml_export_seq high-water mark: %w", err)
 	}
 	return nil
@@ -171,15 +184,15 @@ func (q *fmlExportSequencer) prepare(ctx context.Context, db *gorm.DB) error {
 		return fmt.Errorf("read the fml_export_seq high-water mark: %w", err)
 	}
 	// Rows written by a build that kept no mark can be above it.
-	var highest sql.NullInt64
-	if err := db.Model(&Log{}).Select("MAX(fml_export_seq)").Row().Scan(&highest); err != nil {
-		return fmt.Errorf("read highest fml_export_seq: %w", err)
+	highest, err := highestFMLExportSeqOnRows(db)
+	if err != nil {
+		return err
 	}
 	floor, err := fmlExportSeqFloor()
 	if err != nil {
 		return err
 	}
-	last := max(stored.ReservedSeq, highest.Int64, floor)
+	last := max(stored.ReservedSeq, highest, floor)
 	if last > stored.ReservedSeq {
 		if err := storeFMLExportMark(db, last); err != nil {
 			return fmt.Errorf("store the fml_export_seq high-water mark: %w", err)

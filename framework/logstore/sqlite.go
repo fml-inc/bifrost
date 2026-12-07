@@ -46,6 +46,10 @@ func newSqliteLogStore(ctx context.Context, config *SQLiteConfig, logger schemas
 	}
 	// Settle where the FML feed's sequence resumes before anything is written.
 	if err := s.fmlExport.start(ctx, db); err != nil {
+		// The caller gets no store to close, so release the pool here.
+		if sqlDB, dbErr := db.DB(); dbErr == nil {
+			_ = sqlDB.Close()
+		}
 		return nil, err
 	}
 

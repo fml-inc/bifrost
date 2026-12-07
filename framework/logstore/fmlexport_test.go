@@ -2,6 +2,7 @@ package logstore
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -16,6 +17,7 @@ import (
 	"github.com/maximhq/bifrost/framework/migrator"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 const fmlContentSentinel = "SENTINEL-MESSAGE-CONTENT"
@@ -432,8 +434,35 @@ func TestFMLExportSequence_StartsAboveAConfiguredFloor(t *testing.T) {
 
 	// A floor that is not a number stops the store from opening instead of being ignored.
 	t.Setenv(FMLExportSeqFloorEnv, "seventy-three")
-	_, err = newSqliteLogStore(ctx, &SQLiteConfig{Path: filepath.Join(t.TempDir(), "floor-bad.db")}, testLogger{})
+	badPath := filepath.Join(t.TempDir(), "floor-bad.db")
+	_, err = newSqliteLogStore(ctx, &SQLiteConfig{Path: badPath}, testLogger{})
 	require.ErrorContains(t, err, FMLExportSeqFloorEnv)
+	// The failed open released its pool: with the value corrected, the same file opens.
+	t.Setenv(FMLExportSeqFloorEnv, "")
+	retried, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: badPath}, testLogger{})
+	require.NoError(t, err)
+	require.NoError(t, retried.Close(ctx))
+}
+
+// Opening the store reads the highest number on the rows. That read must be served by the
+// partial index, not by a scan of the log table.
+func TestFMLExportSequence_StartupReadUsesTheSequenceIndex(t *testing.T) {
+	store := newFMLExportStore(t, "plan.db")
+	query := store.db.ToSQL(func(tx *gorm.DB) *gorm.DB {
+		var highest sql.NullInt64
+		return tx.Model(&Log{}).Where("fml_export_seq IS NOT NULL").Select("MAX(fml_export_seq)").Scan(&highest)
+	})
+	rows, err := store.db.Raw("EXPLAIN QUERY PLAN " + query).Rows()
+	require.NoError(t, err)
+	defer rows.Close()
+	var plan strings.Builder
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		require.NoError(t, rows.Scan(&id, &parent, &unused, &detail))
+		plan.WriteString(detail + "\n")
+	}
+	assert.Contains(t, plan.String(), "idx_logs_fml_export_seq")
 }
 
 // The operator sets the floor for one start. If that process exits before it writes a log

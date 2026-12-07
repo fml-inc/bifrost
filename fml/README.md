@@ -41,14 +41,25 @@ notice.
 
 The first start of a build that keeps this mark (`v2.8.0-fml.3`) records the
 highest number on the rows that still exist. It cannot know about rows that
-were deleted earlier, so for that one upgrade start the gateway with
-`BIFROST_FML_EXPORT_SEQ_FLOOR=<the reader's cursor>`: the sequence then starts
-above everything the reader has passed. The log store records the floor when it
-opens, before any request is logged, so one start with it set is enough even if
-that process exits without logging anything. The variable does nothing once the
-mark is past it. The gateway does not start with a value that is not a
-non-negative integer; the error names the variable. If the sequence ever reaches
-the top of its range, log writes fail with an error instead of wrapping.
+were deleted earlier, so that one upgrade needs the reader's cursor, taken while
+nothing can move it:
+
+1. Stop the old gateway container. No new row can be written, and its cleanup
+   cannot delete one.
+2. Let the reader finish: wait for a copy to run and store nothing new, or
+   pause it. A cursor read while the old gateway is still serving can be
+   passed a moment later, and the floor would then be too low.
+3. Read the reader's stored cursor. If more than one reader is being kept, take
+   the highest.
+4. Start the new image with `BIFROST_FML_EXPORT_SEQ_FLOOR=<that cursor>`.
+
+The sequence then starts above everything the reader has passed. The log store
+records the floor when it opens, before any request is logged, so one start
+with it set is enough even if that process exits without logging anything. The
+variable does nothing once the mark is past it. The gateway does not start with
+a value that is not a non-negative integer; the error names the variable. If
+the sequence ever reaches the top of its range, log writes fail with an error
+instead of wrapping.
 
 It assumes a
 single gateway process writes the log store, and rows written before the column
