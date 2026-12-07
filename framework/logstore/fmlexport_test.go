@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -61,6 +62,14 @@ func fmlLog(id string, startedAt time.Time) *Log {
 		RawRequest:            fmlContentSentinel,
 		RawResponse:           fmlContentSentinel,
 	}
+}
+
+// unsetFMLExportSeqFloor removes the floor variable for the rest of the test. t.Setenv
+// registers the restore; an empty value would not do, because it is rejected.
+func unsetFMLExportSeqFloor(t *testing.T) {
+	t.Helper()
+	t.Setenv(FMLExportSeqFloorEnv, "0")
+	require.NoError(t, os.Unsetenv(FMLExportSeqFloorEnv))
 }
 
 func fmlIDs(rows []FMLRequestMetadata) []string {
@@ -437,8 +446,15 @@ func TestFMLExportSequence_StartsAboveAConfiguredFloor(t *testing.T) {
 	badPath := filepath.Join(t.TempDir(), "floor-bad.db")
 	_, err = newSqliteLogStore(ctx, &SQLiteConfig{Path: badPath}, testLogger{})
 	require.ErrorContains(t, err, FMLExportSeqFloorEnv)
+	// So does one that is present but blank: that is a cursor that expanded to nothing,
+	// not a request for no floor.
+	for _, blank := range []string{"", "   ", "\t"} {
+		t.Setenv(FMLExportSeqFloorEnv, blank)
+		_, err = newSqliteLogStore(ctx, &SQLiteConfig{Path: badPath}, testLogger{})
+		require.ErrorContains(t, err, "is set but empty", "value %q", blank)
+	}
 	// The failed open released its pool: with the value corrected, the same file opens.
-	t.Setenv(FMLExportSeqFloorEnv, "")
+	unsetFMLExportSeqFloor(t)
 	retried, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: badPath}, testLogger{})
 	require.NoError(t, err)
 	require.NoError(t, retried.Close(ctx))
@@ -479,7 +495,7 @@ func TestFMLExportSequence_AFloorIsRecordedEvenIfNothingIsWritten(t *testing.T) 
 	require.NoError(t, err)
 	require.NoError(t, store.Close(ctx))
 
-	t.Setenv(FMLExportSeqFloorEnv, "")
+	unsetFMLExportSeqFloor(t)
 	reopened, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: path}, testLogger{})
 	require.NoError(t, err)
 	require.NoError(t, reopened.CreateIfNotExists(ctx, fmlLog("next", started)))

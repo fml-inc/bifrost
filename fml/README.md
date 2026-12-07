@@ -57,7 +57,9 @@ The sequence then starts above everything the reader has passed. The log store
 records the floor when it opens, before any request is logged, so one start
 with it set is enough even if that process exits without logging anything. The
 variable does nothing once the mark is past it. The gateway does not start with
-a value that is not a non-negative integer; the error names the variable. If
+a value that is not a non-negative integer, or with the variable set to nothing
+(a cursor that expanded to an empty string); the error names the variable. To
+run without a floor, leave the variable out entirely. If
 the sequence ever reaches the top of its range, log writes fail with an error
 instead of wrapping.
 

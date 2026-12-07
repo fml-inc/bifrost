@@ -81,17 +81,22 @@ func (FMLExportState) TableName() string { return "fml_export_state" }
 // left set or removed. The gateway does not start with a value it cannot use.
 const FMLExportSeqFloorEnv = "BIFROST_FML_EXPORT_SEQ_FLOOR"
 
-// fmlExportSeqFloor reads FMLExportSeqFloorEnv. Unset is zero. A value that is not a
-// non-negative integer is an error, not zero: ignoring it would quietly drop the
-// protection the operator asked for.
+// fmlExportSeqFloor reads FMLExportSeqFloorEnv. Only a variable that is absent is zero. One
+// that is present must hold a non-negative integer: a blank value is what a script leaves
+// when the cursor it meant to pass expanded to nothing, and treating that as unset would
+// quietly drop the protection the operator asked for.
 func fmlExportSeqFloor() (int64, error) {
-	value := strings.TrimSpace(os.Getenv(FMLExportSeqFloorEnv))
-	if value == "" {
+	raw, present := os.LookupEnv(FMLExportSeqFloorEnv)
+	if !present {
 		return 0, nil
+	}
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return 0, fmt.Errorf("%s is set but empty; give the reader's cursor, or unset the variable", FMLExportSeqFloorEnv)
 	}
 	floor, err := strconv.ParseInt(value, 10, 64)
 	if err != nil || floor < 0 {
-		return 0, fmt.Errorf("%s must be a non-negative integer, got %q", FMLExportSeqFloorEnv, value)
+		return 0, fmt.Errorf("%s must be a non-negative integer, got %q", FMLExportSeqFloorEnv, raw)
 	}
 	return floor, nil
 }
