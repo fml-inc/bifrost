@@ -895,7 +895,7 @@ func (s *RDBLogStore) Create(ctx context.Context, entry *Log) error {
 	if s.db.Dialector.Name() == "postgres" {
 		db = db.Omit("inc_number")
 	}
-	return s.fmlExport.write(ctx, s.db, func(next func() int64) error {
+	return s.fmlExport.write(ctx, s.db, 1, func(next func() int64) error {
 		seq := next()
 		entry.FMLExportSeq = &seq
 		return db.Create(entry).Error
@@ -912,7 +912,7 @@ func (s *RDBLogStore) CreateIfNotExists(ctx context.Context, entry *Log) error {
 	if s.db.Dialector.Name() == "postgres" {
 		db = db.Omit("inc_number")
 	}
-	return s.fmlExport.write(ctx, s.db, func(next func() int64) error {
+	return s.fmlExport.write(ctx, s.db, 1, func(next func() int64) error {
 		seq := next()
 		entry.FMLExportSeq = &seq
 		return db.Clauses(clause.OnConflict{
@@ -952,7 +952,7 @@ func (s *RDBLogStore) BatchCreateIfNotExists(ctx context.Context, entries []*Log
 		db = db.Omit("inc_number")
 	}
 	batchSize, _ := insertBatchSize(s.db, &Log{})
-	return s.fmlExport.write(ctx, s.db, func(next func() int64) error {
+	return s.fmlExport.write(ctx, s.db, len(entries), func(next func() int64) error {
 		for _, entry := range entries {
 			if entry != nil {
 				seq := next()
@@ -978,7 +978,7 @@ func (s *RDBLogStore) Update(ctx context.Context, id string, entry any) error {
 		return err
 	}
 
-	return s.fmlExport.write(ctx, s.db, func(next func() int64) error {
+	return s.fmlExport.write(ctx, s.db, 1, func(next func() int64) error {
 		// The update and its new sequence commit together, so the feed never
 		// shows the changed row under its old position.
 		return s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
@@ -1009,7 +1009,7 @@ func (s *RDBLogStore) BatchUpdate(ctx context.Context, entries []*Log) error {
 	if len(entries) == 0 {
 		return nil
 	}
-	return s.fmlExport.write(ctx, s.db, func(next func() int64) error {
+	return s.fmlExport.write(ctx, s.db, len(entries), func(next func() int64) error {
 		return s.batchUpdate(ctx, entries, next)
 	})
 }

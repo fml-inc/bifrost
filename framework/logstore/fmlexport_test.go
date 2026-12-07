@@ -3,6 +3,7 @@ package logstore
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -248,6 +249,107 @@ func TestFMLExportSequence_ContinuesAfterRestartAndIgnoresUnsequencedRows(t *tes
 	require.NoError(t, err)
 	require.Equal(t, []string{"second"}, fmlIDs(after))
 	assert.Greater(t, after[0].Seq, before[0].Seq)
+}
+
+// The row holding the highest number can be deleted by cleanup after a reader has passed it.
+// A restarted gateway must not hand that number out again: the reader asks for rows after
+// it, and would never see the request that reused it.
+func TestFMLExportSequence_DoesNotReuseANumberWhoseRowWasDeleted(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "deleted.db")
+	started := time.Date(2026, 12, 5, 19, 0, 0, 0, time.UTC)
+
+	store, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: path}, testLogger{})
+	require.NoError(t, err)
+	require.NoError(t, store.CreateIfNotExists(ctx, fmlLog("kept", started)))
+	stale := fmlLog("stale", started)
+	stale.Status = "processing"
+	require.NoError(t, store.CreateIfNotExists(ctx, stale))
+
+	// The reader copies everything and remembers the highest number it saw.
+	read, err := store.ListFMLRequestMetadata(ctx, 0, 10)
+	require.NoError(t, err)
+	require.Equal(t, []string{"kept", "stale"}, fmlIDs(read))
+	cursor := read[len(read)-1].Seq
+
+	// Cleanup deletes the row with the highest number, then the gateway restarts.
+	require.NoError(t, store.Flush(ctx, started.Add(time.Hour)))
+	left, err := store.ListFMLRequestMetadata(ctx, 0, 10)
+	require.NoError(t, err)
+	require.Equal(t, []string{"kept"}, fmlIDs(left))
+	require.NoError(t, store.Close(ctx))
+
+	reopened, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: path}, testLogger{})
+	require.NoError(t, err)
+	require.NoError(t, reopened.CreateIfNotExists(ctx, fmlLog("next", started)))
+	after, err := reopened.ListFMLRequestMetadata(ctx, cursor, 10)
+	require.NoError(t, err)
+	require.Equal(t, []string{"next"}, fmlIDs(after), "the request after the restart is delivered")
+	assert.Greater(t, after[0].Seq, cursor)
+}
+
+// The same, when every sequenced row is gone: an empty table must not restart the count.
+func TestFMLExportSequence_SurvivesAnEmptiedTable(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "emptied.db")
+	started := time.Date(2026, 12, 5, 19, 0, 0, 0, time.UTC)
+
+	store, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: path}, testLogger{})
+	require.NoError(t, err)
+	require.NoError(t, store.BatchCreateIfNotExists(ctx, []*Log{fmlLog("a", started), fmlLog("b", started)}))
+	read, err := store.ListFMLRequestMetadata(ctx, 0, 10)
+	require.NoError(t, err)
+	cursor := read[len(read)-1].Seq
+	require.NoError(t, store.DeleteLogs(ctx, []string{"a", "b"}))
+	require.NoError(t, store.Close(ctx))
+
+	reopened, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: path}, testLogger{})
+	require.NoError(t, err)
+	require.NoError(t, reopened.CreateIfNotExists(ctx, fmlLog("c", started)))
+	after, err := reopened.ListFMLRequestMetadata(ctx, cursor, 10)
+	require.NoError(t, err)
+	require.Equal(t, []string{"c"}, fmlIDs(after))
+}
+
+// A store written by a build that kept no mark has rows above it. The count resumes from
+// the rows, and a mark is stored before the next number is used.
+func TestFMLExportSequence_AdoptsRowsWrittenBeforeTheMarkExisted(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "adopted.db")
+	started := time.Date(2026, 12, 5, 19, 0, 0, 0, time.UTC)
+
+	store, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: path}, testLogger{})
+	require.NoError(t, err)
+	old := fmlLog("old", started)
+	seq := int64(5000)
+	old.FMLExportSeq = &seq
+	require.NoError(t, store.db.Create(old).Error)
+	require.NoError(t, store.CreateIfNotExists(ctx, fmlLog("new", started)))
+
+	after, err := store.ListFMLRequestMetadata(ctx, seq, 10)
+	require.NoError(t, err)
+	require.Equal(t, []string{"new"}, fmlIDs(after))
+	var state FMLExportState
+	require.NoError(t, store.db.Where("name = ?", fmlExportStateName).First(&state).Error)
+	assert.GreaterOrEqual(t, state.ReservedSeq, after[0].Seq, "the stored mark covers every number handed out")
+}
+
+// A batch larger than a reservation block is covered before any of it is written.
+func TestFMLExportSequence_CoversABatchLargerThanABlock(t *testing.T) {
+	ctx := context.Background()
+	store := newFMLExportStore(t, "large-batch.db")
+	started := time.Date(2026, 12, 5, 19, 0, 0, 0, time.UTC)
+	entries := make([]*Log, 0, fmlExportSeqBlock+10)
+	for i := 0; i < fmlExportSeqBlock+10; i++ {
+		entries = append(entries, fmlLog(fmt.Sprintf("row-%04d", i), started))
+	}
+	require.NoError(t, store.BatchCreateIfNotExists(ctx, entries))
+	var highest int64
+	require.NoError(t, store.db.Model(&Log{}).Select("MAX(fml_export_seq)").Row().Scan(&highest))
+	var state FMLExportState
+	require.NoError(t, store.db.Where("name = ?", fmlExportStateName).First(&state).Error)
+	assert.Equal(t, int64(len(entries)), highest)
+	assert.GreaterOrEqual(t, state.ReservedSeq, highest)
 }
 
 // Concurrent writers must commit in sequence order, or a reader could pass a number that is

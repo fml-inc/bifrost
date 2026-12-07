@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // FML request-metadata feed.
@@ -32,31 +33,105 @@ import (
 // were allocated, which is what holding the lock across the write guarantees. A failed write
 // leaves a gap; a retry draws a fresh, higher number.
 //
+// A number is never handed out twice, across restarts included. The log rows cannot be the
+// record of what has been handed out: retention and stale-row cleanup delete them, and the
+// row holding the highest number may be the one deleted. A reader that had already passed
+// that number would then never see the request that reused it. So the highest number that
+// may have been issued is kept in its own table, fml_export_state, and is written there
+// before any number at or below it is used. It is reserved fmlExportSeqBlock at a time, so
+// most writes do not touch it; a restart skips whatever was left of the block.
+//
 // The guarantee is per process. Several gateway processes sharing one log database would
 // each count from the same starting point, so the feed supports a single writer only.
 type fmlExportSequencer struct {
-	mu    sync.Mutex
-	last  int64
-	ready bool
+	mu sync.Mutex
+	// last is the highest number handed out by this process, or the point to resume from.
+	last int64
+	// reserved is the stored high-water mark: no number above it has been handed out.
+	reserved int64
+	ready    bool
 }
 
-// write runs fn while holding the sequencer. fn calls next once per row it writes.
-func (q *fmlExportSequencer) write(ctx context.Context, db *gorm.DB, fn func(next func() int64) error) error {
+// fmlExportSeqBlock is how far past the current need each reservation reaches.
+const fmlExportSeqBlock = 1024
+
+// fmlExportStateName is the key of the feed's one row in fml_export_state.
+const fmlExportStateName = "request_metadata"
+
+// FMLExportState stores the feed's high-water mark apart from the log rows.
+type FMLExportState struct {
+	Name        string `gorm:"column:name;primaryKey;type:varchar(64)"`
+	ReservedSeq int64  `gorm:"column:reserved_seq;not null"`
+}
+
+// TableName sets the table name.
+func (FMLExportState) TableName() string { return "fml_export_state" }
+
+// reserve stores a high-water mark that covers through, plus a block.
+func (q *fmlExportSequencer) reserve(ctx context.Context, db *gorm.DB, through int64) error {
+	reserved := through + fmlExportSeqBlock
+	err := db.WithContext(ctx).Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "name"}},
+		DoUpdates: clause.AssignmentColumns([]string{"reserved_seq"}),
+	}).Create(&FMLExportState{Name: fmlExportStateName, ReservedSeq: reserved}).Error
+	if err != nil {
+		return fmt.Errorf("store the fml_export_seq high-water mark: %w", err)
+	}
+	q.reserved = reserved
+	return nil
+}
+
+// write runs fn while holding the sequencer. fn calls next once per row it writes; count is
+// how many times it will. Every number fn is expected to draw is covered by the stored mark
+// before fn runs, and nothing is written if the mark cannot be stored.
+func (q *fmlExportSequencer) write(ctx context.Context, db *gorm.DB, count int, fn func(next func() int64) error) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if !q.ready {
+		// The migration creates the table. A store opened without migrations, as some
+		// tests build one, gets it here, so a missing table never costs a log write.
+		if !db.WithContext(ctx).Migrator().HasTable(&FMLExportState{}) {
+			if err := db.WithContext(ctx).Migrator().CreateTable(&FMLExportState{}); err != nil {
+				return fmt.Errorf("create fml_export_state: %w", err)
+			}
+		}
+		var stored FMLExportState
+		err := db.WithContext(ctx).Where("name = ?", fmlExportStateName).Limit(1).Find(&stored).Error
+		if err != nil {
+			return fmt.Errorf("read the fml_export_seq high-water mark: %w", err)
+		}
+		// Rows written by a build that kept no mark can be above it.
 		var highest sql.NullInt64
 		row := db.WithContext(ctx).Model(&Log{}).Select("MAX(fml_export_seq)").Row()
 		if err := row.Scan(&highest); err != nil {
 			return fmt.Errorf("read highest fml_export_seq: %w", err)
 		}
-		q.last = highest.Int64
+		q.reserved = stored.ReservedSeq
+		q.last = max(stored.ReservedSeq, highest.Int64)
 		q.ready = true
 	}
-	return fn(func() int64 {
+	if need := q.last + int64(count); need > q.reserved {
+		if err := q.reserve(ctx, db, need); err != nil {
+			return err
+		}
+	}
+	// A caller that draws more than it declared still gets a covered number: the mark is
+	// extended first. If that fails the number is unique in this process but not
+	// recorded, and the write reports it.
+	var uncovered error
+	err := fn(func() int64 {
+		if q.last >= q.reserved {
+			if err := q.reserve(ctx, db, q.last+1); err != nil && uncovered == nil {
+				uncovered = err
+			}
+		}
 		q.last++
 		return q.last
 	})
+	if err != nil {
+		return err
+	}
+	return uncovered
 }
 
 // FMLRequestMetadata is one row of the feed: what a request was, never what it said.

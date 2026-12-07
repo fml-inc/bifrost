@@ -361,6 +361,7 @@ var logstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"relay_logs_add_job_debug_widen_job_status"}, run: migrationRelayLogJobColumns},
 	{IDs: []string{"logs_add_provider_response_id_column"}, run: migrationAddProviderResponseIDColumn},
 	{IDs: []string{"logs_add_fml_export_seq_column"}, run: migrationAddFMLExportSeqColumn},
+	{IDs: []string{"fml_export_state_init"}, run: migrationCreateFMLExportState},
 }
 
 // areThereAnyPendingMigrations returns true if there are any pending migrations to be applied.
@@ -6735,4 +6736,33 @@ func retentionAutovacuumMigration(ctx context.Context, logger schemas.Logger) *m
 			})
 		},
 	}
+}
+
+// migrationCreateFMLExportState creates fml_export_state, the one-row table that holds the
+// request-metadata feed's high-water mark (see fmlexport.go). The mark lives apart from the
+// log rows because those are deleted by retention and cleanup. The table starts empty: the
+// store writes the row before it hands out its first number.
+func migrationCreateFMLExportState(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "fml_export_state_init"
+	logger.Info("[logstore] starting migration %s", migrationName)
+	defer logger.Info("[logstore] finished migration %s", migrationName)
+	opts := *migrator.DefaultOptions
+	opts.UseTransaction = true
+	m := migrator.New(db, &opts, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if tx.Migrator().HasTable(&FMLExportState{}) {
+				return nil
+			}
+			return tx.Migrator().CreateTable(&FMLExportState{})
+		},
+		Rollback: func(tx *gorm.DB) error {
+			return tx.WithContext(ctx).Migrator().DropTable(&FMLExportState{})
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error while creating fml_export_state: %s", err.Error())
+	}
+	return nil
 }

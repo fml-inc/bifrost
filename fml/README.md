@@ -32,7 +32,12 @@ There is also one change that exists only here, with no upstream pull request:
 
 The feed returns an explicit allowlist of metadata columns and no message
 content; a test asserts the exact set of fields on the wire. It pages by write
-order, so a row written late or updated later is still delivered. It assumes a
+order, so a row written late or updated later is still delivered. A sequence
+number is never issued twice: the highest number that may have been issued is
+kept in its own one-row table, `fml_export_state`, because the log rows that
+carry the numbers are deleted by retention and cleanup. A restart can therefore
+leave a gap of up to 1024 numbers, which a reader paging by `after` does not
+notice. It assumes a
 single gateway process writes the log store, and rows written before the column
 existed are not part of it. ClickHouse log stores are not supported.
 
