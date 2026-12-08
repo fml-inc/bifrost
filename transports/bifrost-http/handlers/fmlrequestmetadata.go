@@ -18,7 +18,9 @@ const FMLRequestMetadataRoute = "/api/fml/request-metadata"
 
 // fmlRequestMetadataStore is the part of the log store the feed needs. It is asserted rather
 // than added to logstore.LogStore so that stores without write-order sequencing are simply
-// reported as unsupported.
+// reported as unsupported. The hybrid store (object storage) always has the method and
+// passes the call to the store under it, so over a store that cannot serve the feed the
+// route exists and answers with an error instead of being absent.
 type fmlRequestMetadataStore interface {
 	ListFMLRequestMetadata(ctx context.Context, afterSeq int64, limit int) ([]logstore.FMLRequestMetadata, error)
 }
@@ -28,8 +30,9 @@ type FMLRequestMetadataHandler struct {
 	store fmlRequestMetadataStore
 }
 
-// NewFMLRequestMetadataHandler returns nil when the configured log store cannot serve the
-// feed, so no route is registered for it.
+// NewFMLRequestMetadataHandler returns nil when the configured log store does not have the
+// feed method, so no route is registered for it. See fmlRequestMetadataStore for the
+// hybrid store, which always has it.
 func NewFMLRequestMetadataHandler(store logstore.LogStore) *FMLRequestMetadataHandler {
 	feed, ok := store.(fmlRequestMetadataStore)
 	if !ok {
