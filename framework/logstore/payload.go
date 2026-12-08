@@ -176,6 +176,21 @@ func putFMLIdentity(m map[string]string, l *Log) {
 	putIfPresent(m, "user_agent", l.UserAgent)
 	putIfPresent(m, "served_model", l.ServedModel)
 	putIfPresent(m, "stop_reason", l.StopReason)
+	putFMLRowState(m, l)
+}
+
+// fmlRowStateKeys are the identity keys that always have a value, because a
+// bool and an int cannot be absent. A partial update (a Log carrying only the
+// fields it changes) therefore reports them as false and 0 whatever the request
+// was, so a merge into a stored object must not take them from the update: see
+// HybridLogStore.BatchUpdate, which writes them from the saved row instead.
+var fmlRowStateKeys = map[string]struct{}{
+	"stream":            {},
+	"number_of_retries": {},
+}
+
+// putFMLRowState writes the fmlRowStateKeys from l, which must be a whole row.
+func putFMLRowState(m map[string]string, l *Log) {
 	m["stream"] = strconv.FormatBool(l.Stream)
 	m["number_of_retries"] = strconv.Itoa(l.NumberOfRetries)
 }
