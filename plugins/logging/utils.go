@@ -720,26 +720,25 @@ func retryOnNotFound(ctx context.Context, operation func() error) error {
 	return lastErr
 }
 
-// textRequestParamsAndTools returns the logged params of a text completion, chat or Responses
+// textRequestParams returns the logged params of a text completion, chat or Responses
 // request. It returns nil for every other request kind. The request for the type must be set with
 // non-nil Params, as every converter guarantees. PreLLMHook and passthrough log parsing both use
 // it, so a parsed passthrough row records the same fields as a typed request.
 //
-// FML: the second result, the request's tools in chat shape, is always nil. Upstream returned the
-// tools here as well (Responses tools converted with ToChatTool), which stored every request's
-// tool definitions twice: once inside params, as the client sent them, and once converted. Nothing
-// reads the converted copy, and the dashboard reads tools from params. The signature is kept so
-// the callers do not change.
-func textRequestParamsAndTools(request *schemas.BifrostRequest) (interface{}, []schemas.ChatTool) {
+// FML: upstream's textRequestParamsAndTools also returned the request's tools in chat shape
+// (Responses tools converted with ToChatTool), which stored every request's tool definitions
+// twice: once inside params, as the client sent them, and once converted. Nothing read the
+// converted copy, and the dashboard reads tools from params, so the fork no longer builds it.
+func textRequestParams(request *schemas.BifrostRequest) interface{} {
 	switch request.RequestType {
 	case schemas.TextCompletionRequest, schemas.TextCompletionStreamRequest:
-		return request.TextCompletionRequest.Params, nil
+		return request.TextCompletionRequest.Params
 	case schemas.ChatCompletionRequest, schemas.ChatCompletionStreamRequest:
-		return request.ChatRequest.Params, nil
+		return request.ChatRequest.Params
 	case schemas.ResponsesRequest, schemas.ResponsesStreamRequest, schemas.WebSocketResponsesRequest:
-		return request.ResponsesRequest.Params, nil
+		return request.ResponsesRequest.Params
 	}
-	return nil, nil
+	return nil
 }
 
 // extractInputHistory extracts input history from request input

@@ -1255,7 +1255,6 @@ type InitialLogData struct {
 	ImageVariationInput    *schemas.ImageVariationInput
 	VideoGenerationInput   *schemas.VideoGenerationInput
 	VideoEditInput         *schemas.VideoEditInput
-	Tools                  []schemas.ChatTool
 	RoutingEngineUsed      []string
 	Metadata               map[string]any
 	AgentCorrelationID     string
@@ -4039,10 +4038,10 @@ func (p *LoggerPlugin) captureRequestInput(ctx *schemas.BifrostContext, req *sch
 	case schemas.TextCompletionRequest, schemas.TextCompletionStreamRequest,
 		schemas.ChatCompletionRequest, schemas.ChatCompletionStreamRequest,
 		schemas.ResponsesRequest, schemas.ResponsesStreamRequest, schemas.WebSocketResponsesRequest:
-		initialData.Params, initialData.Tools = textRequestParamsAndTools(req)
+		initialData.Params = textRequestParams(req)
 	case schemas.RealtimeRequest:
 		if req.ResponsesRequest != nil {
-			// FML: the tools stay in Params only; see textRequestParamsAndTools.
+			// FML: the tools stay in Params only; see textRequestParams.
 			initialData.Params = req.ResponsesRequest.Params
 		}
 	case schemas.EmbeddingRequest:
