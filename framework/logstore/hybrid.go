@@ -1754,6 +1754,11 @@ func (h *HybridLogStore) BatchUpdate(ctx context.Context, entries []*Log) error 
 		// Later entries for the same id override earlier ones field by field,
 		// matching the order the DB applies them.
 		for k, v := range h.extractUploadPayload(&payloadEntry) {
+			// FML: the entry is partial, so its stream flag and retry count are
+			// zero values, not facts; they are written from the row below.
+			if _, rowState := fmlRowStateKeys[k]; rowState {
+				continue
+			}
 			if v != "" {
 				upload.payload[k] = v
 			}
@@ -1789,6 +1794,8 @@ func (h *HybridLogStore) BatchUpdate(ctx context.Context, entries []*Log) error 
 		if isPayloadEmpty(u.payload) {
 			continue
 		}
+		// FML: tagRow is the saved row with every entry of the batch applied.
+		putFMLRowState(u.payload, u.tagRow)
 		data, err := sonic.Marshal(u.payload)
 		if err != nil {
 			h.logger.Warn("objectstore: failed to marshal merge payload for log %s: %v", u.logID, err)
