@@ -58,7 +58,10 @@ func TestExtractPayload_RoundTrip(t *testing.T) {
 	payload := ExtractPayload(log)
 	// +1 for metadata, +6 for the always-present index fields (provider, model,
 	// status, timestamp, selected_key_id, selected_key_name) added in #6070.
-	assert.Equal(t, len(payloadFields)+1+6, len(payload), "payload map should have all payload fields plus metadata and index fields")
+	// FML: plus the identity fields this log has (see putFMLIdentity).
+	fmlIdentity := map[string]string{}
+	putFMLIdentity(fmlIdentity, log)
+	assert.Equal(t, len(payloadFields)+1+6+len(fmlIdentity), len(payload), "payload map should have all payload fields plus metadata, index and identity fields")
 	assert.Equal(t, `[{"role":"user","content":"hello"}]`, payload["input_history"])
 	assert.Equal(t, `{"role":"assistant","content":"world"}`, payload["output_message"])
 	assert.Equal(t, `[{"content":[{"type":"text","text":"embed me"}]}]`, payload["embedding_input"])
@@ -695,4 +698,60 @@ func TestAgentRawOnlyPayloadOffload(t *testing.T) {
 	var hydrated AgentLog
 	require.NoError(t, MergeAgentLogPayloadFromJSON(&hydrated, data))
 	require.Equal(t, raw, *hydrated.RawResponse)
+}
+
+// FML: an object must say which request it is without the DB row.
+func TestExtractPayload_CarriesRequestIdentity(t *testing.T) {
+	str := func(v string) *string { return &v }
+	payload := ExtractPayload(&Log{
+		ID:                 "req-1",
+		Object:             "responses_stream",
+		ParentRequestID:    str("parent-1"),
+		SessionID:          str("session-1"),
+		AgentCorrelationID: str("agent-1"),
+		ProviderResponseID: str("msg_01"),
+		UserAgent:          str("claude-cli/2.1"),
+		ServedModel:        str("claude-haiku-5-5-20261001"),
+		StopReason:         str("stop"),
+		Stream:             true,
+		NumberOfRetries:    2,
+	})
+	for key, want := range map[string]string{
+		"id":                   "req-1",
+		"object_type":          "responses_stream",
+		"parent_request_id":    "parent-1",
+		"session_id":           "session-1",
+		"agent_correlation_id": "agent-1",
+		"provider_response_id": "msg_01",
+		"user_agent":           "claude-cli/2.1",
+		"served_model":         "claude-haiku-5-5-20261001",
+		"stop_reason":          "stop",
+		"stream":               "true",
+		"number_of_retries":    "2",
+	} {
+		if got := payload[key]; got != want {
+			t.Errorf("payload[%q] = %q, want %q", key, got, want)
+		}
+	}
+
+	// Absent identity stays absent rather than becoming an empty string.
+	bare := ExtractPayload(&Log{ID: "req-2"})
+	for _, key := range []string{"session_id", "agent_correlation_id", "provider_response_id", "parent_request_id", "user_agent"} {
+		if _, ok := bare[key]; ok {
+			t.Errorf("payload has %q for a request without one", key)
+		}
+	}
+
+	// Reading an object back does not take identity from it: the row owns it.
+	data, err := sonic.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored := &Log{ID: "row-id"}
+	if err := MergePayloadFromJSON(restored, data); err != nil {
+		t.Fatal(err)
+	}
+	if restored.ID != "row-id" || restored.SessionID != nil || restored.ProviderResponseID != nil {
+		t.Errorf("identity was applied from the object: id=%q session=%v response=%v", restored.ID, restored.SessionID, restored.ProviderResponseID)
+	}
 }
