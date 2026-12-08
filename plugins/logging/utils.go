@@ -720,23 +720,24 @@ func retryOnNotFound(ctx context.Context, operation func() error) error {
 	return lastErr
 }
 
-// textRequestParamsAndTools returns the logged params and tools of a text completion, chat or
-// Responses request: the request's own params, plus its tools in chat shape (Responses tools are
-// converted with ToChatTool). It returns nil for every other request kind. The request for the
-// type must be set with non-nil Params, as every converter guarantees. PreLLMHook and passthrough log
-// parsing both use it, so a parsed passthrough row records the same fields as a typed request.
+// textRequestParamsAndTools returns the logged params of a text completion, chat or Responses
+// request. It returns nil for every other request kind. The request for the type must be set with
+// non-nil Params, as every converter guarantees. PreLLMHook and passthrough log parsing both use
+// it, so a parsed passthrough row records the same fields as a typed request.
+//
+// FML: the second result, the request's tools in chat shape, is always nil. Upstream returned the
+// tools here as well (Responses tools converted with ToChatTool), which stored every request's
+// tool definitions twice: once inside params, as the client sent them, and once converted. Nothing
+// reads the converted copy, and the dashboard reads tools from params. The signature is kept so
+// the callers do not change.
 func textRequestParamsAndTools(request *schemas.BifrostRequest) (interface{}, []schemas.ChatTool) {
 	switch request.RequestType {
 	case schemas.TextCompletionRequest, schemas.TextCompletionStreamRequest:
 		return request.TextCompletionRequest.Params, nil
 	case schemas.ChatCompletionRequest, schemas.ChatCompletionStreamRequest:
-		return request.ChatRequest.Params, request.ChatRequest.Params.Tools
+		return request.ChatRequest.Params, nil
 	case schemas.ResponsesRequest, schemas.ResponsesStreamRequest, schemas.WebSocketResponsesRequest:
-		var tools []schemas.ChatTool
-		for _, tool := range request.ResponsesRequest.Params.Tools {
-			tools = append(tools, *tool.ToChatTool())
-		}
-		return request.ResponsesRequest.Params, tools
+		return request.ResponsesRequest.Params, nil
 	}
 	return nil, nil
 }
