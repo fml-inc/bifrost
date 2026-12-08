@@ -170,10 +170,6 @@ LogEntry:
     params:
       type: object
       additionalProperties: true
-    tools:
-      type: array
-      items:
-        $ref: '../../schemas/inference/chat.yaml#/ChatTool'
     tool_calls:
       type: array
       items:
