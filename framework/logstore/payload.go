@@ -151,7 +151,33 @@ func ExtractPayload(l *Log) map[string]string {
 	if l.Latency != nil {
 		m["latency"] = strconv.FormatFloat(*l.Latency, 'f', -1, 64)
 	}
+	putFMLIdentity(m, l)
 	return m
+}
+
+// putFMLIdentity writes into the snapshot the fields that say which request an
+// object is: its id and type, the session and agent it belongs to, and the
+// provider's response id. Upstream keeps these in the DB row only, so an object
+// read on its own (by FML's importer, or after the gateway's database is lost)
+// could not be attached to a session. Like the attribution fields above, they
+// are not payloadFields: the row keeps them, and reading an object back does
+// not take them from it. They hold the values as of upload time.
+func putFMLIdentity(m map[string]string, l *Log) {
+	if l.ID != "" {
+		m["id"] = l.ID
+	}
+	if l.Object != "" {
+		m["object_type"] = l.Object
+	}
+	putIfPresent(m, "parent_request_id", l.ParentRequestID)
+	putIfPresent(m, "session_id", l.SessionID)
+	putIfPresent(m, "agent_correlation_id", l.AgentCorrelationID)
+	putIfPresent(m, "provider_response_id", l.ProviderResponseID)
+	putIfPresent(m, "user_agent", l.UserAgent)
+	putIfPresent(m, "served_model", l.ServedModel)
+	putIfPresent(m, "stop_reason", l.StopReason)
+	m["stream"] = strconv.FormatBool(l.Stream)
+	m["number_of_retries"] = strconv.Itoa(l.NumberOfRetries)
 }
 
 // putIfPresent sets the key only when v is non-nil and non-empty, so absent
