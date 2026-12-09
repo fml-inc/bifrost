@@ -173,6 +173,7 @@ func putFMLIdentity(m map[string]string, l *Log) {
 	putIfPresent(m, "session_id", l.SessionID)
 	putIfPresent(m, "agent_correlation_id", l.AgentCorrelationID)
 	putIfPresent(m, "provider_response_id", l.ProviderResponseID)
+	putIfPresent(m, "provider_request_id", l.ProviderRequestID)
 	putIfPresent(m, "user_agent", l.UserAgent)
 	putIfPresent(m, "served_model", l.ServedModel)
 	putIfPresent(m, "stop_reason", l.StopReason)

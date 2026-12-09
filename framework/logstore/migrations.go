@@ -362,6 +362,7 @@ var logstoreMigrationSteps = []migrationStep{
 	{IDs: []string{"logs_add_provider_response_id_column"}, run: migrationAddProviderResponseIDColumn},
 	{IDs: []string{"logs_add_fml_export_seq_column"}, run: migrationAddFMLExportSeqColumn},
 	{IDs: []string{"fml_export_state_init"}, run: migrationCreateFMLExportState},
+	{IDs: []string{"logs_add_provider_request_id_column"}, run: migrationAddProviderRequestIDColumn},
 }
 
 // areThereAnyPendingMigrations returns true if there are any pending migrations to be applied.
@@ -5390,6 +5391,47 @@ func providerResponseIDColumnMigration(ctx context.Context, logger schemas.Logge
 			return dropColumnIfExists(tx, logger, &Log{}, "provider_response_id")
 		},
 	}
+}
+
+// migrationAddProviderRequestIDColumn adds provider_request_id to the logs table: the request
+// identifier the provider put on its response headers. It is a column for the same reason
+// provider_response_id is: nothing else on the row holds it. There is no backfill and no
+// index; the value is carried into the exported object and is not queried.
+func migrationAddProviderRequestIDColumn(ctx context.Context, db *gorm.DB, logger schemas.Logger) error {
+	migrationName := "logs_add_provider_request_id_column"
+	logger.Info("[logstore] starting migration %s", migrationName)
+	defer logger.Info("[logstore] finished migration %s", migrationName)
+	opts := *migrator.DefaultOptions
+	opts.UseTransaction = true
+	m := migrator.New(db, &opts, []*migrator.Migration{{
+		ID: migrationName,
+		Migrate: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			// logs is the hottest table: bound the wait so the ALTER cannot queue
+			// behind a long read and hold up every statement that follows it.
+			if err := boundDDLLockWait(tx); err != nil {
+				return err
+			}
+			if err := addColumnIfNotExists(tx, logger, &Log{}, "provider_request_id"); err != nil {
+				return fmt.Errorf("failed to add provider_request_id column: %w", err)
+			}
+			return nil
+		},
+		Rollback: func(tx *gorm.DB) error {
+			tx = tx.WithContext(ctx)
+			if err := refuseRollbackWhileRecorded(tx, migrationName, []any{&Log{}}, "provider_request_id"); err != nil {
+				return err
+			}
+			if err := boundDDLLockWait(tx); err != nil {
+				return err
+			}
+			return dropColumnIfExists(tx, logger, &Log{}, "provider_request_id")
+		},
+	}})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error while adding provider_request_id column: %s", err.Error())
+	}
+	return nil
 }
 
 // migrationAddFMLExportSeqColumn adds fml_export_seq to the logs table: the write-order
