@@ -20,7 +20,7 @@ images:
 substitutions:
   _IMAGE: us-central1-docker.pkg.dev/fml-app-prod/fml/bifrost
   # <upstream release>-fml.<our revision on that release>
-  _VERSION: 2.8.0-fml.5
+  _VERSION: 2.8.0-fml.6
 options:
   # The UI's vite build runs out of memory on small builders.
   machineType: E2_HIGHCPU_32
