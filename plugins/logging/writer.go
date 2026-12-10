@@ -1545,35 +1545,25 @@ func applyPendingProviderResponseID(entry *logstore.Log, pending *PendingLogData
 }
 
 // providerRequestIDHeaders are the response headers a provider names its request in, in the
-// order they are looked for: Anthropic's request-id, then the x-request-id OpenAI and most
-// others send.
-var providerRequestIDHeaders = [...]string{"request-id", "x-request-id"}
+// order they are looked for: Anthropic's request-id, the x-request-id api.openai.com and most
+// others send, then the x-oai-request-id chatgpt.com sends in its place (the Codex passthrough).
+var providerRequestIDHeaders = [...]string{"request-id", "x-request-id", "x-oai-request-id"}
 
 // providerRequestID returns the request identifier the provider put on its response headers,
 // or "" when it sent none. Claude Code records the same value as requestId in its transcript.
-// The headers are read from the context, where the provider leaves them for both unary and
-// streamed responses, and otherwise from the response itself (a passthrough response carries
-// its own). Header names are matched without regard to case.
-func providerRequestID(ctx *schemas.BifrostContext, result *schemas.BifrostResponse) string {
-	if ctx != nil {
-		if headers, ok := ctx.Value(schemas.BifrostContextKeyProviderResponseHeaders).(map[string]string); ok {
-			if id := requestIDFromHeaders(headers); id != "" {
-				return id
-			}
-		}
-	}
-	if result == nil {
+// Header names are matched without regard to case.
+//
+// The headers are read from the context only, where a provider leaves the headers of the HTTP
+// response to this attempt, for unary and streamed responses and for errors alike. The headers
+// on a response's own fields are not read: the Codex WebSocket relay puts the connection's
+// handshake headers on every turn, and those name the connection, not the turn's request, so
+// every turn of a connection would record the same id. A relay turn therefore records none.
+func providerRequestID(ctx *schemas.BifrostContext) string {
+	if ctx == nil {
 		return ""
 	}
-	if extra := result.GetExtraFields(); extra != nil {
-		if id := requestIDFromHeaders(extra.ProviderResponseHeaders); id != "" {
-			return id
-		}
-	}
-	if result.PassthroughResponse != nil {
-		return requestIDFromHeaders(result.PassthroughResponse.Headers)
-	}
-	return ""
+	headers, _ := ctx.Value(schemas.BifrostContextKeyProviderResponseHeaders).(map[string]string)
+	return requestIDFromHeaders(headers)
 }
 
 func requestIDFromHeaders(headers map[string]string) string {

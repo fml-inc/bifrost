@@ -5403,7 +5403,18 @@ func migrationAddProviderRequestIDColumn(ctx context.Context, db *gorm.DB, logge
 	defer logger.Info("[logstore] finished migration %s", migrationName)
 	opts := *migrator.DefaultOptions
 	opts.UseTransaction = true
-	m := migrator.New(db, &opts, []*migrator.Migration{{
+	m := migrator.New(db, &opts, []*migrator.Migration{providerRequestIDColumnMigration(ctx, logger)})
+	if err := m.Migrate(); err != nil {
+		return fmt.Errorf("error while adding provider_request_id column: %s", err.Error())
+	}
+	return nil
+}
+
+// providerRequestIDColumnMigration refuses its rollback while provider_request_id holds a value,
+// as providerResponseIDColumnMigration does: the column is the only place the id was recorded.
+func providerRequestIDColumnMigration(ctx context.Context, logger schemas.Logger) *migrator.Migration {
+	const migrationName = "logs_add_provider_request_id_column"
+	return &migrator.Migration{
 		ID: migrationName,
 		Migrate: func(tx *gorm.DB) error {
 			tx = tx.WithContext(ctx)
@@ -5427,11 +5438,7 @@ func migrationAddProviderRequestIDColumn(ctx context.Context, db *gorm.DB, logge
 			}
 			return dropColumnIfExists(tx, logger, &Log{}, "provider_request_id")
 		},
-	}})
-	if err := m.Migrate(); err != nil {
-		return fmt.Errorf("error while adding provider_request_id column: %s", err.Error())
 	}
-	return nil
 }
 
 // migrationAddFMLExportSeqColumn adds fml_export_seq to the logs table: the write-order

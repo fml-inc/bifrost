@@ -1571,6 +1571,33 @@ func TestProviderResponseIDColumnMigration_NonRollbackable(t *testing.T) {
 	assert.False(t, db.Migrator().HasColumn(&Log{}, "provider_response_id"))
 }
 
+// The provider request ID is recorded nowhere else on the row, so its migration behaves as
+// provider_response_id's does: it adds the column, runs twice without error, and refuses a
+// rollback while any row holds a value.
+func TestProviderRequestIDColumnMigration_NonRollbackable(t *testing.T) {
+	ctx := context.Background()
+	store, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: filepath.Join(t.TempDir(), "provider-request-id.db")}, testLogger{})
+	require.NoError(t, err)
+	db := store.db
+	require.True(t, db.Migrator().HasColumn(&Log{}, "provider_request_id"), "the migration adds the column")
+	require.NoError(t, providerRequestIDColumnMigration(ctx, testLogger{}).Migrate(db), "the migration is idempotent")
+
+	now := time.Now().UTC()
+	requestID := "req_011CZxEVbUo3wXn6yYpiFZHs"
+	require.NoError(t, db.Create(&Log{ID: "log-1", Timestamp: now, CreatedAt: now, Object: "chat.completion", Provider: "anthropic", Model: "claude-haiku-4-5", Status: "success", ProviderRequestID: &requestID}).Error)
+
+	err = providerRequestIDColumnMigration(ctx, testLogger{}).Rollback(db)
+	require.Error(t, err, "rollback must refuse while provider_request_id holds a value")
+	assert.Contains(t, err.Error(), "non-rollbackable")
+	var stored string
+	require.NoError(t, db.Model(&Log{}).Where("id = ?", "log-1").Pluck("provider_request_id", &stored).Error)
+	assert.Equal(t, requestID, stored)
+
+	require.NoError(t, db.Model(&Log{}).Where("id = ?", "log-1").Update("provider_request_id", nil).Error)
+	require.NoError(t, providerRequestIDColumnMigration(ctx, testLogger{}).Rollback(db), "an empty column rolls back")
+	assert.False(t, db.Migrator().HasColumn(&Log{}, "provider_request_id"))
+}
+
 func TestRoundTripIDColumnMigration_NonRollbackable(t *testing.T) {
 	ctx := context.Background()
 	store, err := newSqliteLogStore(ctx, &SQLiteConfig{Path: filepath.Join(t.TempDir(), "round-trip-id.db")}, testLogger{})
