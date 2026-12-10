@@ -328,7 +328,8 @@ func (mc *ModelCatalog) computeProvidersForModel(model string) []schemas.ModelPr
 // checks, not by the static keyconfig allow set).
 //
 //   - allowedModels=["*"]: defer to GetProvidersForModel (with custom-provider
-//     fast path when list-models is disabled).
+//     fast path when list-models is disabled), and admit any model on a
+//     configured provider that has no routable key.
 //   - allowedModels=[]: deny-by-default.
 //   - explicit allowedModels: direct or provider-prefixed match against the
 //     provider's catalog.
@@ -344,7 +345,15 @@ func (mc *ModelCatalog) IsModelAllowedForProvider(provider schemas.ModelProvider
 		if isCustomProvider && hasListModelsEndpointDisabled {
 			return true
 		}
-		return slices.Contains(mc.GetProvidersForModel(model), provider)
+		if slices.Contains(mc.GetProvidersForModel(model), provider) {
+			return true
+		}
+		// FML: the catalog lists a provider's models through its keys, so it lists none for a
+		// configured provider without a routable key. Such a provider serves a request only with
+		// a credential the caller brings (a subscription token forwarded by the gateway), and no
+		// key's model list applies to it. A named entry already admits the model there without
+		// the catalog; the wildcard has to as well. Upstream: maximhq/bifrost#11118.
+		return providerConfig != nil && !mc.keyconf.HasProvider(provider)
 	}
 	if allowedModels.IsEmpty() {
 		return false

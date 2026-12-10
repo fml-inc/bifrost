@@ -371,3 +371,44 @@ func TestKeyAliasTargets(t *testing.T) {
 		t.Error("HasKeyAliases = false when a key has an alias")
 	}
 }
+
+// TestIsModelAllowedForProvider_WildcardWithoutKeys covers a built-in provider that stores no key
+// because every request brings its own credential (a Claude or ChatGPT subscription login forwarded
+// by the gateway). An allowlist that names a model admits it there without asking the catalog, so
+// ["*"] has to admit it too; the catalog cannot, because it lists a provider's models only through
+// that provider's keys.
+func TestIsModelAllowedForProvider_WildcardWithoutKeys(t *testing.T) {
+	mc := NewTestCatalog(map[string]string{"gpt-4o": "gpt-4o"})
+	anyModel := schemas.WhiteList{"*"}
+	off := false
+	configured := &configstore.ProviderConfig{}
+
+	// OpenAI is configured with no keys. Anthropic has one key limited to a single model, and
+	// Gemini has a key that is switched off.
+	mc.SetKeyConfigForProvider(schemas.OpenAI, nil)
+	mc.SetKeyConfigForProvider(schemas.Anthropic, []schemas.Key{{ID: "k1", Models: schemas.WhiteList{"claude-sonnet-4-6"}}})
+	mc.SetKeyConfigForProvider(schemas.Gemini, []schemas.Key{{ID: "k2", Models: anyModel, Enabled: &off}})
+
+	for _, tc := range []struct {
+		name     string
+		provider schemas.ModelProvider
+		model    string
+		cfg      *configstore.ProviderConfig
+		allowed  schemas.WhiteList
+		want     bool
+	}{
+		{"a named model is admitted without keys", schemas.OpenAI, "gpt-new", configured, schemas.WhiteList{"gpt-new"}, true},
+		{"a wildcard admits any model without keys", schemas.OpenAI, "gpt-new", configured, anyModel, true},
+		{"an empty allowlist still denies", schemas.OpenAI, "gpt-new", configured, schemas.WhiteList{}, false},
+		{"a provider that is not configured is not opened", schemas.OpenAI, "gpt-new", nil, anyModel, false},
+		{"a provider with a key keeps that key's model list", schemas.Anthropic, "claude-other", configured, anyModel, false},
+		{"a provider with a key still admits what the key allows", schemas.Anthropic, "claude-sonnet-4-6", configured, anyModel, true},
+		{"a provider whose keys are all off has no key to serve with either", schemas.Gemini, "gemini-new", configured, anyModel, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := mc.IsModelAllowedForProvider(tc.provider, tc.model, tc.cfg, tc.allowed); got != tc.want {
+				t.Errorf("IsModelAllowedForProvider(%s, %q, %v) = %v, want %v", tc.provider, tc.model, tc.allowed, got, tc.want)
+			}
+		})
+	}
+}
