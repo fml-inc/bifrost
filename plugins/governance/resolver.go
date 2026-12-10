@@ -346,11 +346,7 @@ func literalAccessFor(access schemas.Access, catalog *modelcatalog.ModelCatalog,
 					providerConfig = &config
 				}
 			}
-			if catalog.IsModelAllowedForProvider(schemas.ModelProvider(provider), model, providerConfig, schemas.WhiteList(allowed)) {
-				return true
-			}
-			// FML: a literal request is bound for its provider already, so this is admission.
-			return catalog.AdmitsAnyModelWithoutKeys(schemas.ModelProvider(provider), providerConfig, schemas.WhiteList(allowed))
+			return catalog.IsModelAllowedForProvider(schemas.ModelProvider(provider), model, providerConfig, schemas.WhiteList(allowed))
 		}
 	}
 	// A copy of the access itself keeps every permit and level; Bases is only the granting level, so

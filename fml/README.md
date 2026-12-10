@@ -37,7 +37,7 @@ merged branch and the Terraform pin is moved to it (see Build).
 
 ## Patches carried
 
-Based on upstream tag `transports/v2.8.0`.
+Based on upstream tag `transports/v2.9.0`.
 
 | Upstream PR                                                  | What it adds                                                                  | Why FML needs it                                               |
 | ------------------------------------------------------------ | ----------------------------------------------------------------------------- | -------------------------------------------------------------- |
@@ -53,7 +53,6 @@ There is also one change that exists only here, with no upstream pull request:
 | Feed served with object storage | `HybridLogStore` (the store in use when `logs_store.object_storage` is set) serves the request-metadata feed from its database (`framework/logstore/hybrid_fmlfeed.go`). Without it the transport finds no feed on the store and registers no route, so the feed returns 404 as soon as object storage is turned on. With object storage a request is listed more than once: marking a row as offloaded is a row update, which draws a new sequence number, so it appears at insert, at completion and after each upload. Readers must upsert by request id (FML's copy does). |
 | Request identity in objects   | With `object_storage` on, each request's object also carries `id`, `object_type`, `session_id`, `agent_correlation_id`, `provider_response_id`, `provider_request_id`, `parent_request_id`, `user_agent`, `served_model`, `stop_reason`, `stream` and `number_of_retries` (`putFMLIdentity` in `framework/logstore/payload.go`). The row still owns them; reading an object back does not take them from it. | FML imports requests from the bucket. Upstream keeps these fields in the DB row only, so an object on its own could not be attached to a session. |
 | Provider request id          | A `provider_request_id` column on `logs`, filled by the logging plugin from the provider's response headers (`request-id`, else `x-request-id`, else the `x-oai-request-id` chatgpt.com sends; `providerRequestID` in `plugins/logging/writer.go`), and carried into the exported object. It is not in the request-metadata feed. A turn on the Codex WebSocket relay records none: the only headers there are the connection's. | Claude Code writes this value as `requestId` on every assistant line of its transcript. Upstream forwards the header to the client but does not store it. |
-| Wildcard model list without keys | A virtual key whose `allowed_models` is `["*"]` admits any model on a configured provider that has no routable key, for a request already bound for that provider (`AdmitsAnyModelWithoutKeys` in `framework/modelcatalog/models.go`, asked by the governance matchers). It does not make the provider a candidate when a bare model name is routed: load balancing asks through a separate matcher (`WithCandidateMatcher` in `framework/grant/access.go`), finds none, and the catalog resolver pins the request to its route's own provider. A provider that has a key is unchanged. Reported upstream as [#11118](https://github.com/maximhq/bifrost/issues/11118). | The gateway stores no provider keys, so upstream's catalog lists no models for its providers and a wildcard admitted nothing: every model had to be named on every key, and a model a subscription gained later was refused until it was added. Both providers sit on every key, so a wildcard that also made them routing candidates would send half of Claude Code's requests to `openai`. |
 
 The feed returns an explicit allowlist of metadata columns and no message
 content; a test asserts the exact set of fields on the wire. It pages by write
@@ -104,6 +103,12 @@ changelog and `tests/e2e/api/collections/provider-harness.json` hunks are left
 out: they conflict on every upstream merge and do not affect the build.
 
 Drop a patch from this table, and from the branch, once upstream releases it.
+
+One upstream test is edited: `TestObjectMirrorCopyHoldsEveryStoredColumn`
+(`framework/logstore/mirror_test.go`) requires every `logs` column to be copied
+to an `object_storage_routes` bucket or listed as storage-local, and
+`fml_export_seq` is listed there. Expect that hunk to conflict when upstream
+changes the list.
 
 ## Build
 
