@@ -710,6 +710,7 @@ func TestExtractPayload_CarriesRequestIdentity(t *testing.T) {
 		SessionID:          str("session-1"),
 		AgentCorrelationID: str("agent-1"),
 		ProviderResponseID: str("msg_01"),
+		ProviderRequestID:  str("req_01"),
 		UserAgent:          str("claude-cli/2.1"),
 		ServedModel:        str("claude-haiku-5-5-20261001"),
 		StopReason:         str("stop"),
@@ -723,6 +724,7 @@ func TestExtractPayload_CarriesRequestIdentity(t *testing.T) {
 		"session_id":           "session-1",
 		"agent_correlation_id": "agent-1",
 		"provider_response_id": "msg_01",
+		"provider_request_id":  "req_01",
 		"user_agent":           "claude-cli/2.1",
 		"served_model":         "claude-haiku-5-5-20261001",
 		"stop_reason":          "stop",
@@ -736,7 +738,7 @@ func TestExtractPayload_CarriesRequestIdentity(t *testing.T) {
 
 	// Absent identity stays absent rather than becoming an empty string.
 	bare := ExtractPayload(&Log{ID: "req-2"})
-	for _, key := range []string{"session_id", "agent_correlation_id", "provider_response_id", "parent_request_id", "user_agent"} {
+	for _, key := range []string{"session_id", "agent_correlation_id", "provider_response_id", "provider_request_id", "parent_request_id", "user_agent"} {
 		if _, ok := bare[key]; ok {
 			t.Errorf("payload has %q for a request without one", key)
 		}

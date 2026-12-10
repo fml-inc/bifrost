@@ -2462,6 +2462,7 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 	attemptTrail, _ := ctx.Value(schemas.BifrostContextKeyAttemptTrail).([]schemas.KeyAttemptRecord)
 	projectID := bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceProjectID)
 	projectName := bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceProjectName)
+	upstreamRequestID := providerRequestID(ctx)
 
 	// Extract routing engine logs from context before entering goroutine
 	routingEngineLogs := formatRoutingEngineLogs(ctx.GetRoutingEngineLogs())
@@ -2478,6 +2479,9 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 
 	// Build the complete log entry with input (from PreLLMHook) + output (from PostLLMHook)
 	entry := buildCompleteLogEntryFromPending(pending)
+	// The provider's request id comes from the response headers, so it is known for every
+	// outcome that got a response at all: a completed stream, a unary response or an error.
+	applyProviderRequestID(entry, upstreamRequestID)
 	if !contentLoggingEnabled {
 		// The final policy is stricter than the one the inputs were captured under (a virtual key or
 		// project stamped after our PreLLMHook, as on the passthrough path): take them back out.

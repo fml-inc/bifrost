@@ -1544,6 +1544,48 @@ func applyPendingProviderResponseID(entry *logstore.Log, pending *PendingLogData
 	}
 }
 
+// providerRequestIDHeaders are the response headers a provider names its request in, in the
+// order they are looked for: Anthropic's request-id, the x-request-id api.openai.com and most
+// others send, then the x-oai-request-id chatgpt.com sends in its place (the Codex passthrough).
+var providerRequestIDHeaders = [...]string{"request-id", "x-request-id", "x-oai-request-id"}
+
+// providerRequestID returns the request identifier the provider put on its response headers,
+// or "" when it sent none. Claude Code records the same value as requestId in its transcript.
+// Header names are matched without regard to case.
+//
+// The headers are read from the context only, where a provider leaves the headers of the HTTP
+// response to this attempt, for unary and streamed responses and for errors alike. The headers
+// on a response's own fields are not read: the Codex WebSocket relay puts the connection's
+// handshake headers on every turn, and those name the connection, not the turn's request, so
+// every turn of a connection would record the same id. A relay turn therefore records none.
+func providerRequestID(ctx *schemas.BifrostContext) string {
+	if ctx == nil {
+		return ""
+	}
+	headers, _ := ctx.Value(schemas.BifrostContextKeyProviderResponseHeaders).(map[string]string)
+	return requestIDFromHeaders(headers)
+}
+
+func requestIDFromHeaders(headers map[string]string) string {
+	for _, want := range providerRequestIDHeaders {
+		for name, value := range headers {
+			if value != "" && len(value) <= maxPersistedProviderResponseIDLen && strings.EqualFold(name, want) {
+				return value
+			}
+		}
+	}
+	return ""
+}
+
+// applyProviderRequestID records the provider's request identifier on the row.
+func applyProviderRequestID(entry *logstore.Log, id string) {
+	if entry == nil || id == "" {
+		return
+	}
+	recorded := id
+	entry.ProviderRequestID = &recorded
+}
+
 // applyUserEmail records the governance-stamped user email on an LLM row when the context carries one.
 func applyUserEmail(ctx *schemas.BifrostContext, entry *logstore.Log) {
 	if email, _ := ctx.Value(schemas.BifrostContextKeyUserEmail).(string); email != "" {
