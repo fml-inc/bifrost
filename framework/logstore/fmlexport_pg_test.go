@@ -116,3 +116,30 @@ func TestFMLExportSequencePG_TheMarkIsCommittedWithSynchronousCommitOn(t *testin
 	require.NoError(t, relaxed.Where("name = ?", fmlExportStateName).First(&state).Error)
 	assert.Equal(t, int64(4096), state.ReservedSeq)
 }
+
+// The Postgres cost update is one statement per chunk; each row in it takes a new sequence
+// in the same transaction.
+func TestFMLExportSequencePG_BulkUpdateCostMovesEachRow(t *testing.T) {
+	store, db := setupPerfTestDB(t)
+	ctx := context.Background()
+	started := time.Now().UTC()
+	t.Cleanup(func() { _ = db.Exec("DELETE FROM logs WHERE id LIKE 'fbc-%'").Error })
+	for _, id := range []string{"fbc-a", "fbc-b", "fbc-c"} {
+		require.NoError(t, store.CreateIfNotExists(ctx, fmlLog(id, started)))
+	}
+	first, err := store.ListFMLRequestMetadata(ctx, 0, 10)
+	require.NoError(t, err)
+	require.Len(t, first, 3)
+	cursor := first[2].Seq
+
+	require.NoError(t, store.BulkUpdateCost(ctx, map[string]CostUpdate{
+		"fbc-a": {Total: 0.5, Input: 0.5},
+		"fbc-c": {Total: 0.7, Input: 0.7},
+	}))
+	after, err := store.ListFMLRequestMetadata(ctx, cursor, 10)
+	require.NoError(t, err)
+	require.Equal(t, []string{"fbc-a", "fbc-c"}, fmlIDs(after))
+	require.NotNil(t, after[1].Cost)
+	assert.Equal(t, 0.7, *after[1].Cost)
+	assert.NotEqual(t, after[0].Seq, after[1].Seq)
+}

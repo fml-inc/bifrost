@@ -1113,13 +1113,16 @@ func (s *RDBLogStore) batchUpdate(ctx context.Context, entries []*Log, next func
 			if err != nil {
 				return err
 			}
-			if err := tx.Model(&Log{}).Where("id = ?", entry.ID).UpdateColumn("fml_export_seq", next()).Error; err != nil {
-				return err
-			}
 			// content_summary is omitted: SerializeFields regenerates it from the
 			// entry's own payload, and an output-only entry would otherwise replace
 			// the input summary already on the row.
-			if err := tx.Model(&Log{}).Where("id = ?", entry.ID).Omit("content_summary").Updates(serialized).Error; err != nil {
+			// FML: fml_export_seq is omitted too. An entry that was read from the store,
+			// or passed to Create earlier, carries the row's old sequence, and writing it
+			// back would hide this update from a feed reader already past that number.
+			if err := tx.Model(&Log{}).Where("id = ?", entry.ID).Omit("content_summary", "fml_export_seq").Updates(serialized).Error; err != nil {
+				return err
+			}
+			if err := tx.Model(&Log{}).Where("id = ?", entry.ID).UpdateColumn("fml_export_seq", next()).Error; err != nil {
 				return err
 			}
 			if entry.RealtimeInputCorrection != nil {
@@ -1144,23 +1147,49 @@ func (s *RDBLogStore) BulkUpdateCost(ctx context.Context, updates map[string]Cos
 		return nil
 	}
 
-	if s.db.Dialector.Name() == "postgres" {
-		return s.bulkUpdateCostPostgres(ctx, updates)
-	}
-
-	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		for id, u := range updates {
-			if err := tx.Model(&Log{}).Where("id = ?", id).Updates(map[string]interface{}{
-				"cost":            u.Total,
-				"input_cost":      u.Input,
-				"output_cost":     u.Output,
-				"additional_cost": u.Additional,
-			}).Error; err != nil {
-				return err
-			}
+	// FML: the feed serves cost, so a repriced row takes a new sequence with its new cost.
+	return s.fmlExport.write(ctx, s.db, len(updates), func(next func() int64) error {
+		if s.db.Dialector.Name() == "postgres" {
+			return s.bulkUpdateCostPostgres(ctx, updates, next)
 		}
-		return nil
+
+		return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			for id, u := range updates {
+				if err := tx.Model(&Log{}).Where("id = ?", id).Updates(map[string]interface{}{
+					"cost":            u.Total,
+					"input_cost":      u.Input,
+					"output_cost":     u.Output,
+					"additional_cost": u.Additional,
+					"fml_export_seq":  next(),
+				}).Error; err != nil {
+					return err
+				}
+			}
+			return nil
+		})
 	})
+}
+
+// buildFMLExportSeqPostgresSQL builds the statement that gives each of ids its new feed
+// sequence, in the shape buildBulkUpdateCostPostgresSQL uses for the costs. It is a second
+// statement in the same transaction so that upstream's statement stays as it is.
+func buildFMLExportSeqPostgresSQL(ids []string, next func() int64) (string, []interface{}) {
+	var sqlBuilder strings.Builder
+	args := make([]interface{}, 0, len(ids)*2)
+	sqlBuilder.WriteString("UPDATE logs SET fml_export_seq = v.seq FROM (VALUES ")
+	for i, id := range ids {
+		if i > 0 {
+			sqlBuilder.WriteString(",")
+		}
+		sqlBuilder.WriteString("($")
+		sqlBuilder.WriteString(strconv.Itoa(i*2 + 1))
+		sqlBuilder.WriteString("::text,$")
+		sqlBuilder.WriteString(strconv.Itoa(i*2 + 2))
+		sqlBuilder.WriteString("::bigint)")
+		args = append(args, id, next())
+	}
+	sqlBuilder.WriteString(") AS v(id, seq) WHERE logs.id = v.id")
+	return sqlBuilder.String(), args
 }
 
 // GetNodeUsageAfter returns per-budget cost and per-rate-limit request/token usage
@@ -1335,7 +1364,7 @@ func buildBulkUpdateCostPostgresSQL(ids []string, updates map[string]CostUpdate)
 
 // bulkUpdateCostPostgres applies chunked PostgreSQL bulk cost updates to avoid
 // issuing one UPDATE per log row.
-func (s *RDBLogStore) bulkUpdateCostPostgres(ctx context.Context, updates map[string]CostUpdate) error {
+func (s *RDBLogStore) bulkUpdateCostPostgres(ctx context.Context, updates map[string]CostUpdate, next func() int64) error {
 	ids := make([]string, 0, len(updates))
 	for id := range updates {
 		ids = append(ids, id)
@@ -1347,6 +1376,10 @@ func (s *RDBLogStore) bulkUpdateCostPostgres(ctx context.Context, updates map[st
 			end := min(start+bulkUpdateCostChunkSize, len(ids))
 			query, args := buildBulkUpdateCostPostgresSQL(ids[start:end], updates)
 			if err := tx.Exec(query, args...).Error; err != nil {
+				return err
+			}
+			seqQuery, seqArgs := buildFMLExportSeqPostgresSQL(ids[start:end], next)
+			if err := tx.Exec(seqQuery, seqArgs...).Error; err != nil {
 				return err
 			}
 		}
@@ -1404,21 +1437,25 @@ func (s *RDBLogStore) BulkBackfillBillingPayloads(ctx context.Context, updates m
 		return nil
 	}
 
-	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		for id, backfill := range updates {
-			// Both written unconditionally, including an empty cache_debug: the gate
-			// infers "already backfilled" from token_usage being present on an
-			// offloaded row, so an empty cache_debug beside it correctly reads as
-			// "the object held none" rather than "not yet recovered".
-			columns := map[string]any{
-				"token_usage": backfill.TokenUsage,
-				"cache_debug": backfill.CacheDebug,
+	// FML: the feed reads token_usage, so a row that gets it back takes a new sequence.
+	return s.fmlExport.write(ctx, s.db, len(updates), func(next func() int64) error {
+		return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			for id, backfill := range updates {
+				// Both written unconditionally, including an empty cache_debug: the gate
+				// infers "already backfilled" from token_usage being present on an
+				// offloaded row, so an empty cache_debug beside it correctly reads as
+				// "the object held none" rather than "not yet recovered".
+				columns := map[string]any{
+					"token_usage":    backfill.TokenUsage,
+					"cache_debug":    backfill.CacheDebug,
+					"fml_export_seq": next(),
+				}
+				if err := tx.Model(&Log{}).Where("id = ?", id).Updates(columns).Error; err != nil {
+					return err
+				}
 			}
-			if err := tx.Model(&Log{}).Where("id = ?", id).Updates(columns).Error; err != nil {
-				return err
-			}
-		}
-		return nil
+			return nil
+		})
 	})
 }
 
