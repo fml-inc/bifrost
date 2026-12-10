@@ -688,3 +688,85 @@ func TestRequireSplitCatchesASkew(t *testing.T) {
 	stat, critical = splitFit(names, map[string]int{"a": 0.7 * weightDraws, "b": 0.3 * weightDraws}, weights)
 	require.Less(t, stat, critical, "an exact 70/30 split should fit 70/30 weights")
 }
+
+// TestLoadBalanceProvider_WildcardOnProvidersWithoutKeys is the subscription gateway's shape (FML;
+// upstream: maximhq/bifrost#11118): anthropic and openai are both configured with no keys, because
+// each request brings its caller's subscription token, and one virtual key holds both.
+//
+// ["*"] has to admit any model on the provider a request is bound for, and must not make either
+// provider a candidate for a bare model name: a provider without keys would claim every model, and
+// half of Claude's requests would be sent to openai, which cannot serve them. With no candidate the
+// request leaves here without a provider and the catalog resolver pins it to its route's own.
+func TestLoadBalanceProvider_WildcardOnProvidersWithoutKeys(t *testing.T) {
+	newPlugin := func(t *testing.T, anthropicModels, openaiModels []string) *GovernancePlugin {
+		t.Helper()
+		vk := buildVirtualKeyWithProviders("vk1", "sk-bf-lb", "LB VK", []configstoreTables.TableVirtualKeyProviderConfig{
+			buildProviderConfig("anthropic", anthropicModels),
+			buildProviderConfig("openai", openaiModels),
+		})
+		p := newLoadBalanceTestPlugin(t, vk)
+		mc := modelcatalog.NewTestCatalog(nil)
+		mc.SetKeyConfigForProvider(schemas.Anthropic, nil)
+		mc.SetKeyConfigForProvider(schemas.OpenAI, nil)
+		p.modelCatalog = mc
+		p.inMemoryStore = &mockInMemoryStore{configuredProviders: map[schemas.ModelProvider]configstore.ProviderConfig{
+			schemas.Anthropic: {},
+			schemas.OpenAI:    {},
+		}}
+		return p
+	}
+	const picks = 200
+
+	t.Run("named lists route a bare model to the provider that names it", func(t *testing.T) {
+		p := newPlugin(t, []string{"claude-fable-5-2"}, []string{"gpt-6-astra"})
+		for range picks {
+			got, err := loadBalance(t, p, presentCtx("sk-bf-lb"), "claude-fable-5-2")
+			require.NoError(t, err)
+			require.Equal(t, "anthropic/claude-fable-5-2", got)
+		}
+	})
+
+	t.Run("wildcards offer neither provider for a bare model", func(t *testing.T) {
+		p := newPlugin(t, []string{"*"}, []string{"*"})
+		for _, model := range []string{"claude-fable-5-2", "gpt-6.2-sol", "a-model-nobody-listed"} {
+			for range picks {
+				got, err := loadBalance(t, p, presentCtx("sk-bf-lb"), model)
+				require.NoError(t, err)
+				require.Equal(t, model, got, "no provider may be selected")
+			}
+		}
+	})
+
+	t.Run("wildcards admit any model on the provider the request is bound for", func(t *testing.T) {
+		p := newPlugin(t, []string{"*"}, []string{"*"})
+		access, err := p.ResolveAccess(presentCtx("sk-bf-lb"))
+		require.NoError(t, err)
+		require.NotNil(t, access)
+		assert.True(t, access.IsModelAllowed("anthropic", "claude-fable-5-2"))
+		assert.True(t, access.IsModelAllowed("anthropic", "a-model-nobody-listed"))
+		assert.True(t, access.IsModelAllowed("openai", "gpt-6.2-sol"))
+		assert.Empty(t, access.ProvidersForModel("claude-fable-5-2"))
+		// The resolver pins only to a provider this list holds.
+		assert.ElementsMatch(t, []string{"anthropic", "openai"}, access.GrantedProvidersForModel("claude-fable-5-2"))
+		// Admitted as written too, which is how a request that skips key selection is checked.
+		literal := literalAccessFor(access, p.modelCatalog, p.inMemoryStore)
+		assert.True(t, literal.IsModelAllowed("anthropic", "a-model-nobody-listed"))
+	})
+
+	t.Run("named lists still refuse what they do not name", func(t *testing.T) {
+		p := newPlugin(t, []string{"claude-fable-5-2"}, []string{"gpt-6-astra"})
+		access, err := p.ResolveAccess(presentCtx("sk-bf-lb"))
+		require.NoError(t, err)
+		assert.True(t, access.IsModelAllowed("anthropic", "claude-fable-5-2"))
+		assert.False(t, access.IsModelAllowed("anthropic", "gpt-6-astra"))
+		assert.False(t, access.IsModelAllowed("openai", "claude-fable-5-2"))
+	})
+
+	t.Run("a wildcard on a provider that is not configured admits nothing", func(t *testing.T) {
+		p := newPlugin(t, []string{"*"}, []string{"*"})
+		p.inMemoryStore = &mockInMemoryStore{configuredProviders: map[schemas.ModelProvider]configstore.ProviderConfig{}}
+		access, err := p.ResolveAccess(presentCtx("sk-bf-lb"))
+		require.NoError(t, err)
+		assert.False(t, access.IsModelAllowed("anthropic", "claude-fable-5-2"))
+	})
+}
