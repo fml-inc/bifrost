@@ -149,6 +149,68 @@ func TestFMLRequestMetadata_RedeliversAnUpdatedRow(t *testing.T) {
 	assert.ErrorIs(t, store.Update(ctx, "missing", map[string]any{"status": "success"}), ErrNotFound)
 }
 
+// A reader that has already taken a row must be given it again when a repricing changes
+// its cost, or when token usage recovered from object storage is written back to it.
+func TestFMLRequestMetadata_RedeliversARepricedOrBackfilledRow(t *testing.T) {
+	ctx := context.Background()
+	store := newFMLExportStore(t, "reprice.db")
+	started := time.Date(2026, 12, 5, 19, 0, 0, 0, time.UTC)
+	require.NoError(t, store.CreateIfNotExists(ctx, fmlLog("repriced", started)))
+	require.NoError(t, store.CreateIfNotExists(ctx, fmlLog("backfilled", started.Add(time.Minute))))
+	require.NoError(t, store.CreateIfNotExists(ctx, fmlLog("untouched", started.Add(2*time.Minute))))
+
+	first, err := store.ListFMLRequestMetadata(ctx, 0, 10)
+	require.NoError(t, err)
+	require.Len(t, first, 3)
+	cursor := first[2].Seq
+
+	require.NoError(t, store.BulkUpdateCost(ctx, map[string]CostUpdate{"repriced": {Total: 0.5, Input: 0.4, Output: 0.1}}))
+	afterReprice, err := store.ListFMLRequestMetadata(ctx, cursor, 10)
+	require.NoError(t, err)
+	require.Equal(t, []string{"repriced"}, fmlIDs(afterReprice))
+	require.NotNil(t, afterReprice[0].Cost)
+	assert.Equal(t, 0.5, *afterReprice[0].Cost)
+	cursor = afterReprice[0].Seq
+
+	recovered := `{"prompt_tokens":100,"prompt_tokens_details":{"cached_read_tokens":60,"cached_write_tokens":45},"completion_tokens":20,"total_tokens":120}`
+	require.NoError(t, store.BulkBackfillBillingPayloads(ctx, map[string]BillingPayloadBackfill{"backfilled": {TokenUsage: recovered}}))
+	afterBackfill, err := store.ListFMLRequestMetadata(ctx, cursor, 10)
+	require.NoError(t, err)
+	require.Equal(t, []string{"backfilled"}, fmlIDs(afterBackfill))
+	require.NotNil(t, afterBackfill[0].CachedWriteTokens)
+	assert.EqualValues(t, 45, *afterBackfill[0].CachedWriteTokens)
+}
+
+// An entry handed to BatchUpdate may already carry the row's sequence, because it was read
+// from the store or passed to Create earlier. The update must still move the row.
+func TestFMLRequestMetadata_BatchUpdateIgnoresASequenceOnTheEntry(t *testing.T) {
+	ctx := context.Background()
+	store := newFMLExportStore(t, "stale-seq.db")
+	entry := fmlLog("request", time.Date(2026, 12, 5, 19, 0, 0, 0, time.UTC))
+	require.NoError(t, store.Create(ctx, entry))
+	require.NotNil(t, entry.FMLExportSeq, "Create leaves the sequence it drew on the entry")
+
+	first, err := store.ListFMLRequestMetadata(ctx, 0, 10)
+	require.NoError(t, err)
+	require.Len(t, first, 1)
+	cursor := first[0].Seq
+
+	entry.Status = "error"
+	require.NoError(t, store.BatchUpdate(ctx, []*Log{entry}))
+	after, err := store.ListFMLRequestMetadata(ctx, cursor, 10)
+	require.NoError(t, err)
+	require.Equal(t, []string{"request"}, fmlIDs(after))
+	assert.Equal(t, "error", after[0].Status)
+	assert.Greater(t, after[0].Seq, cursor)
+}
+
+func TestBuildFMLExportSeqPostgresSQL(t *testing.T) {
+	seq := int64(40)
+	query, args := buildFMLExportSeqPostgresSQL([]string{"a", "b"}, func() int64 { seq++; return seq })
+	assert.Equal(t, "UPDATE logs SET fml_export_seq = v.seq FROM (VALUES ($1::text,$2::bigint),($3::text,$4::bigint)) AS v(id, seq) WHERE logs.id = v.id", query)
+	assert.Equal(t, []interface{}{"a", int64(41), "b", int64(42)}, args)
+}
+
 // The feed is the one log route published outside the gateway, so nothing a user or model
 // wrote may appear in it.
 func TestFMLRequestMetadata_CarriesNoMessageContent(t *testing.T) {
