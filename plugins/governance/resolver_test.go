@@ -1499,7 +1499,7 @@ func TestModelMatcherReadsOnlyTheProviderItChecks(t *testing.T) {
 	}}}
 	plugin := &GovernancePlugin{modelCatalog: modelcatalog.NewTestCatalog(nil), inMemoryStore: store}
 
-	matcher := plugin.modelMatcher(emptyCtx())
+	matcher := plugin.modelMatcher(emptyCtx(), true)
 	require.NotNil(t, matcher)
 	assert.True(t, matcher("openai", "gpt-4o", []string{"gpt-4o"}, []string{"*"}))
 	assert.Zero(t, store.wholeMap, "a model check does not read the whole provider map")
