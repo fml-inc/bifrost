@@ -37,7 +37,7 @@ merged branch and the Terraform pin is moved to it (see Build).
 
 ## Patches carried
 
-Based on upstream tag `transports/v2.8.0`.
+Based on upstream tag `transports/v2.9.0`.
 
 | Upstream PR                                                  | What it adds                                                                  | Why FML needs it                                               |
 | ------------------------------------------------------------ | ----------------------------------------------------------------------------- | -------------------------------------------------------------- |
@@ -104,6 +104,12 @@ changelog and `tests/e2e/api/collections/provider-harness.json` hunks are left
 out: they conflict on every upstream merge and do not affect the build.
 
 Drop a patch from this table, and from the branch, once upstream releases it.
+
+One upstream test is edited: `TestObjectMirrorCopyHoldsEveryStoredColumn`
+(`framework/logstore/mirror_test.go`) requires every `logs` column to be copied
+to an `object_storage_routes` bucket or listed as storage-local, and
+`fml_export_seq` is listed there. Expect that hunk to conflict when upstream
+changes the list.
 
 ## Build
 
