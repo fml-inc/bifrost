@@ -2733,10 +2733,11 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 			entry.Status = logStatusForError(entry.ErrorDetailsParsed)
 		}
 		// The final chunk carries the completed response whether or not the accumulator ran,
-		// so its ID is read here once for every branch above. A stream that ends in an error
-		// chunk, or whose final chunk names no ID, keeps the one buildCompleteLogEntryFromPending
-		// copied from its earlier chunks.
-		if isFinalChunk {
+		// so its ID is read here once for every branch above. An error ends the row too, and the
+		// chunk it arrives with can be the first to name the response. A terminal call whose
+		// response names no ID keeps the one buildCompleteLogEntryFromPending copied from its
+		// earlier chunks.
+		if isFinalChunk || bifrostErr != nil {
 			applyProviderResponseID(entry, result)
 		}
 		applySpeechSessionInput(entry, result, contentLoggingEnabled)
@@ -2784,6 +2785,11 @@ func (p *LoggerPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 		entry.Status = logStatusForError(bifrostErr)
 		applyModelAlias(entry, originalModelRequested, resolvedModelUsed)
 		entry.ErrorDetailsParsed = sanitizeErrorForLogging(bifrostErr, contentLoggingEnabled, shouldStoreRaw)
+		// A plugin that runs after the provider answered (a guardrail) can block the response.
+		// The hook then gets the response alongside the error, and the row keeps its ID.
+		if result != nil {
+			applyProviderResponseID(entry, result)
+		}
 		// Realtime turns that fail mid-stream still need their input transcript
 		// surfaced — backfill from bifrostErr.ExtraFields.RawRequest if present.
 		if requestType == schemas.RealtimeRequest {
@@ -4058,7 +4064,7 @@ func (p *LoggerPlugin) PostMCPHook(ctx *schemas.BifrostContext, resp *schemas.Bi
 }
 
 // captureRequestInput records a request's loggable input on data: the conversation (input history
-// or Responses input), params, tools and the per-kind inputs (embedding, speech, transcription,
+// or Responses input), params (which carry the tools) and the per-kind inputs (embedding, speech, transcription,
 // OCR, image and video), trimming media past the large-payload request threshold. PreLLMHook runs
 // it for typed requests; passthrough log parsing runs it for the typed request decoded from a
 // passthrough body, so both rows record the same fields. ctx may be nil (no threshold).

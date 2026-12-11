@@ -338,6 +338,7 @@ func literalAccessFor(access schemas.Access, catalog *modelcatalog.ModelCatalog,
 	}
 	var matcher grant.ModelMatcher
 	if catalog != nil {
+		admits := keylessAdmission(catalog, store)
 		matcher = func(provider, model string, allowed []string) bool {
 			var providerConfig *configstore.ProviderConfig
 			if store != nil {
@@ -350,7 +351,7 @@ func literalAccessFor(access schemas.Access, catalog *modelcatalog.ModelCatalog,
 				return true
 			}
 			// FML: a literal request is bound for its provider already, so this is admission.
-			return catalog.AdmitsAnyModelWithoutKeys(schemas.ModelProvider(provider), providerConfig, schemas.WhiteList(allowed))
+			return admits(provider, allowed)
 		}
 	}
 	// A copy of the access itself keeps every permit and level; Bases is only the granting level, so

@@ -10,6 +10,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/grant"
+	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/maximhq/bifrost/framework/tracing"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1061,6 +1062,22 @@ func benchCtx(_ *configstoreTables.TableVirtualKey) *schemas.BifrostContext {
 func BenchmarkResolveAccess(b *testing.B) {
 	vk := benchVK()
 	plugin := benchPlugin(b, benchStore(b, vk))
+
+	b.ReportAllocs()
+	for b.Loop() {
+		if access, err := plugin.ResolveAccess(benchCtx(vk)); err != nil || access == nil {
+			b.Fatal("no access resolved")
+		}
+	}
+}
+
+// BenchmarkResolveAccessWithCatalog is BenchmarkResolveAccess on a plugin that has a model catalog,
+// which is when an access is given its model matchers. (FML; upstream: maximhq/bifrost#11125.)
+func BenchmarkResolveAccessWithCatalog(b *testing.B) {
+	vk := benchVK()
+	plugin := benchPlugin(b, benchStore(b, vk))
+	plugin.modelCatalog = modelcatalog.NewTestCatalog(nil)
+	plugin.admitsWithoutKeys = keylessAdmission(plugin.modelCatalog, plugin.inMemoryStore)
 
 	b.ReportAllocs()
 	for b.Loop() {
