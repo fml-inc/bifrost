@@ -194,6 +194,10 @@ type GovernancePlugin struct {
 	// Transport dependencies
 	inMemoryStore InMemoryStore
 
+	// admitsWithoutKeys is the admission matcher every access is given, built once from the model
+	// catalog and the in-memory store (see keylessAdmission). Nil without a model catalog. (FML)
+	admitsWithoutKeys grant.AdmissionMatcher
+
 	cfgMutex sync.RWMutex
 
 	isVkMandatory         *bool
@@ -298,6 +302,7 @@ func Init(
 		tracker:               tracker,
 		configStore:           configStore,
 		modelCatalog:          modelCatalog,
+		admitsWithoutKeys:     keylessAdmission(modelCatalog, inMemoryStore),
 		mcpCatalog:            mcpCatalog,
 		logger:                logger,
 		isVkMandatory:         isVkMandatory,
@@ -368,6 +373,7 @@ func InitFromStore(
 		tracker:               tracker,
 		configStore:           configStore,
 		modelCatalog:          modelCatalog,
+		admitsWithoutKeys:     keylessAdmission(modelCatalog, inMemoryStore),
 		mcpCatalog:            mcpCatalog,
 		logger:                logger,
 		inMemoryStore:         inMemoryStore,
@@ -1089,8 +1095,8 @@ func (p *GovernancePlugin) ResolveAccess(ctx *schemas.BifrostContext) (schemas.A
 // selection will for this request: through the model catalog, over the keys that can serve it.
 func (p *GovernancePlugin) newAccess(ctx *schemas.BifrostContext, bases []schemas.Permit, levelMode grant.CompositionMode, scoping schemas.Permit, mode grant.CompositionMode) *grant.Access {
 	return grant.NewAccess(bases, levelMode, scoping, mode, nil).
-		WithKeyScopedMatcher(p.modelMatcher(ctx, true)).
-		WithCandidateMatcher(p.modelMatcher(ctx, false)).
+		WithKeyScopedMatcher(p.modelMatcher(ctx)).
+		WithAdmissionMatcher(p.admitsWithoutKeys).
 		WithAliasTargets(p.aliasTargets(ctx))
 }
 
@@ -1099,12 +1105,7 @@ func (p *GovernancePlugin) newAccess(ctx *schemas.BifrostContext, bases []schema
 // provider-prefixed entries resolve exactly as they do everywhere else. Without a catalog, names
 // are matched as written. A name that only a key alias makes allowed is judged over the keys that
 // can serve this request (see allowedThroughKeys).
-//
-// FML: admitting says which question is being asked. true is whether a request may run on a provider
-// it is already bound for, where ["*"] on a provider without keys admits any model
-// (AdmitsAnyModelWithoutKeys). false is whether the provider may be offered a bare model name, where
-// it does not: a provider without keys must not claim models.
-func (p *GovernancePlugin) modelMatcher(ctx *schemas.BifrostContext, admitting bool) grant.KeyScopedModelMatcher {
+func (p *GovernancePlugin) modelMatcher(ctx *schemas.BifrostContext) grant.KeyScopedModelMatcher {
 	if p.modelCatalog == nil {
 		return nil
 	}
@@ -1115,10 +1116,29 @@ func (p *GovernancePlugin) modelMatcher(ctx *schemas.BifrostContext, admitting b
 				providerConfig = &config
 			}
 		}
-		if allowedThroughKeys(contextOf(ctx), p.modelCatalog, schemas.ModelProvider(provider), model, providerConfig, allowed, keyIDs) {
-			return true
+		return allowedThroughKeys(contextOf(ctx), p.modelCatalog, schemas.ModelProvider(provider), model, providerConfig, allowed, keyIDs)
+	}
+}
+
+// keylessAdmission is the access's admission matcher (FML; upstream: maximhq/bifrost#11125): ["*"]
+// on a configured provider with no key switched on admits any model, for a request already bound
+// for that provider (AdmitsAnyModelWithoutKeys). It answers whether a request may run there, never
+// whether the provider may be offered a bare model name: a provider without keys must not claim
+// models. It reads nothing of the request, so the plugin builds it once. Without a catalog there is
+// none.
+func keylessAdmission(catalog *modelcatalog.ModelCatalog, store InMemoryStore) grant.AdmissionMatcher {
+	if catalog == nil {
+		return nil
+	}
+	return func(provider string, allowed []string) bool {
+		if store == nil || !schemas.WhiteList(allowed).IsUnrestricted() {
+			return false
 		}
-		return admitting && p.modelCatalog.AdmitsAnyModelWithoutKeys(schemas.ModelProvider(provider), providerConfig, schemas.WhiteList(allowed))
+		config, ok := configuredProvider(store, schemas.ModelProvider(provider))
+		if !ok {
+			return false
+		}
+		return catalog.AdmitsAnyModelWithoutKeys(schemas.ModelProvider(provider), &config, config.Keys, schemas.WhiteList(allowed))
 	}
 }
 

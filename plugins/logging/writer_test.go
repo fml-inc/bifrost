@@ -2856,6 +2856,62 @@ func TestPostLLMHookStreamRecordsProviderResponseIDWithoutTracer(t *testing.T) {
 	}
 }
 
+// TestPostLLMHookBlockedResponseKeepsProviderResponseID: a plugin that runs after the provider
+// answered can block a non-streaming response, and the hook then gets the response alongside the
+// error. The row is an error row and still names the response the provider produced.
+func TestPostLLMHookBlockedResponseKeepsProviderResponseID(t *testing.T) {
+	store := newTestStore(t)
+	disabled := true
+	plugin, err := Init(context.Background(), &Config{DisableContentLogging: &disabled}, testLogger{}, store, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+	const requestID = "req-blocked-response-id"
+	const responseID = "chatcmpl-blocked-1"
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyRequestID, requestID)
+	req := &schemas.BifrostRequest{
+		RequestType: schemas.ChatCompletionRequest,
+		ChatRequest: &schemas.BifrostChatRequest{Provider: schemas.OpenAI, Model: "gpt-4o-mini", Params: &schemas.ChatParameters{}},
+	}
+	if _, _, err = plugin.PreLLMHook(ctx, req); err != nil {
+		t.Fatalf("PreLLMHook() error = %v", err)
+	}
+
+	result := &schemas.BifrostResponse{
+		ChatResponse: &schemas.BifrostChatResponse{
+			ID:    responseID,
+			Model: "gpt-4o-mini",
+			ExtraFields: schemas.BifrostResponseExtraFields{
+				RequestType: schemas.ChatCompletionRequest,
+				Provider:    schemas.OpenAI,
+			},
+		},
+	}
+	blocked := &schemas.BifrostError{
+		StatusCode: schemas.Ptr(400),
+		Error:      &schemas.ErrorField{Message: "response blocked"},
+	}
+	if _, _, err = plugin.PostLLMHook(ctx, result, blocked); err != nil {
+		t.Fatalf("PostLLMHook() error = %v", err)
+	}
+	if err := plugin.Cleanup(); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+
+	logEntry, err := store.FindByID(context.Background(), requestID)
+	if err != nil {
+		t.Fatalf("FindByID() error = %v", err)
+	}
+	if logEntry.Status != "error" {
+		t.Fatalf("expected error status, got %q", logEntry.Status)
+	}
+	if logEntry.ProviderResponseID == nil || *logEntry.ProviderResponseID != responseID {
+		t.Fatalf("provider_response_id = %v, want %q", logEntry.ProviderResponseID, responseID)
+	}
+}
+
 // TestPostLLMHookInterruptedStreamKeepsProviderResponseID drives a stream whose early chunk names
 // the response and which then fails or is cancelled. The terminal hook call carries no response,
 // so the row must take the ID from the earlier chunk. Content logging is off, which leaves the
@@ -2927,6 +2983,58 @@ func TestPostLLMHookInterruptedStreamKeepsProviderResponseID(t *testing.T) {
 				t.Fatalf("provider_response_id = %v, want %q", logEntry.ProviderResponseID, responseID)
 			}
 		})
+	}
+}
+
+// TestPostLLMHookErrorWithFirstStreamChunkKeepsProviderResponseID covers a stream whose first
+// ID-bearing chunk reaches the hook together with an error, as when an earlier post-hook fails the
+// chunk. The stream-end indicator is not set, yet the error ends the row, so the ID has to be read
+// from this one call: no earlier chunk carried it.
+func TestPostLLMHookErrorWithFirstStreamChunkKeepsProviderResponseID(t *testing.T) {
+	responseID := "resp_0a1b2c3d4e5f"
+	requestID := "req-error-with-first-chunk"
+	store := newTestStore(t)
+	disabled := true
+	plugin, err := Init(context.Background(), &Config{DisableContentLogging: &disabled}, testLogger{}, store, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("Init() error = %v", err)
+	}
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyRequestID, requestID)
+	req := &schemas.BifrostRequest{
+		RequestType: schemas.ResponsesStreamRequest,
+		ResponsesRequest: &schemas.BifrostResponsesRequest{
+			Provider: schemas.OpenAI,
+			Model:    "gpt-5",
+			Params:   &schemas.ResponsesParameters{},
+		},
+	}
+	if _, _, err = plugin.PreLLMHook(ctx, req); err != nil {
+		t.Fatalf("PreLLMHook() error = %v", err)
+	}
+
+	created := &schemas.BifrostResponse{ResponsesStreamResponse: &schemas.BifrostResponsesStreamResponse{
+		Response:    &schemas.BifrostResponsesResponse{ID: &responseID, Model: "gpt-5"},
+		ExtraFields: schemas.BifrostResponseExtraFields{RequestType: schemas.ResponsesStreamRequest, Provider: schemas.OpenAI},
+	}}
+	refused := &schemas.BifrostError{Error: &schemas.ErrorField{Message: "refused by a later plugin"}}
+	if _, _, err = plugin.PostLLMHook(ctx, created, refused); err != nil {
+		t.Fatalf("PostLLMHook() error = %v", err)
+	}
+	if err := plugin.Cleanup(); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+
+	logEntry, err := store.FindByID(context.Background(), requestID)
+	if err != nil {
+		t.Fatalf("FindByID() error = %v", err)
+	}
+	if logEntry.Status == "success" {
+		t.Fatalf("expected a non-success status, got %q", logEntry.Status)
+	}
+	if logEntry.ProviderResponseID == nil || *logEntry.ProviderResponseID != responseID {
+		t.Fatalf("provider_response_id = %v, want %q", logEntry.ProviderResponseID, responseID)
 	}
 }
 
