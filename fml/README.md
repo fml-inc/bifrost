@@ -128,6 +128,34 @@ The gateway's Terraform (`infra/gcp/terraform/subscription-gateway` in
 The build uses `transports/Dockerfile.local`, not the release Dockerfile. See
 the comment in `fml/cloudbuild.yaml` for why that matters.
 
+### ARM64 image for external deployments
+
+Use a clean checkout of the merged `fml/release` branch on an ARM64 Docker
+builder. The script uses the same version and local Go modules as Cloud Build.
+It builds a local image and checks its architecture. It leaves the Google
+Artifact Registry image and the subscription gateway unchanged.
+
+```bash
+/bin/bash fml/build-arm64.sh
+```
+
+After testing, sign in to GHCR with package write access and push the exact
+image name printed by the script. Use a fresh version for each release and
+never replace a published tag.
+
+```bash
+version=$(sed -n 's/^  _VERSION: //p' fml/cloudbuild.yaml)
+docker push "ghcr.io/fml-inc/bifrost:v$version"
+```
+
+On first publication, a package admin must make the `bifrost` package public
+for anonymous pulls. Verify from a signed-out Docker client before announcing
+the release.
+
+```bash
+docker pull --platform linux/arm64 "ghcr.io/fml-inc/bifrost:v$version"
+```
+
 ## Keep the mirrors in sync
 
 ```bash
