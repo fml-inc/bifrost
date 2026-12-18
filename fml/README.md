@@ -132,8 +132,9 @@ the comment in `fml/cloudbuild.yaml` for why that matters.
 
 Use a clean checkout of the merged `fml/release` branch on an ARM64 Docker
 builder. The script uses the same version and local Go modules as Cloud Build.
-It builds a local image and checks its architecture. It leaves the Google
-Artifact Registry image and the subscription gateway unchanged.
+It loads the image into Docker's local image store and checks its architecture.
+The image includes `LICENSE` and `THIRD_PARTY_NOTICES.md` under `/licenses/`.
+The Google Artifact Registry image and the subscription gateway stay unchanged.
 
 ```bash
 /bin/bash fml/build-arm64.sh
@@ -193,8 +194,9 @@ remote `origin`.
 2. Build the new state on a scratch branch cut from that tag: re-apply each
    remaining upstream patch (`gh pr diff <number> --repo maximhq/bifrost | git
    apply --3way`, excluding the changelog and harness files), then bring over
-   the FML-only change and this `fml/` folder from `origin/fml/release`. On the
-   same branch, set `_VERSION` in `fml/cloudbuild.yaml` to the new
+   the FML-only changes and this `fml/` folder from `origin/fml/release`. Keep
+   the `!THIRD_PARTY_NOTICES.md` exception in `.dockerignore` for the ARM64
+   build. On the same branch, set `_VERSION` in `fml/cloudbuild.yaml` to the new
    `<upstream release>-fml.1`, and update the base tag and the tables in this
    file. Everything the release needs is then in the tree that gets reviewed.
 3. Run the Go tests for the packages the patches touch, with a Go workspace

@@ -12,11 +12,13 @@ image="ghcr.io/fml-inc/bifrost:v$version"
 
 # Keep the local Go workspace and pinned base images from the fork's recipe.
 # TypeScript exceeds Node's default 2 GiB heap on smaller ARM64 builders.
-sed 's/RUN npm run build-enterprise/RUN NODE_OPTIONS=--max-old-space-size=6144 npm run build-enterprise/' \
-    transports/Dockerfile.local |
-    docker build --platform linux/arm64 --file - --build-arg "VERSION=$version" \
-        --label "org.opencontainers.image.source=https://github.com/fml-inc/bifrost" \
-        --tag "$image" .
+{
+    sed 's/RUN npm run build-enterprise/RUN NODE_OPTIONS=--max-old-space-size=6144 npm run build-enterprise/' \
+        transports/Dockerfile.local
+    printf '\nCOPY LICENSE THIRD_PARTY_NOTICES.md /licenses/\n'
+} | docker build --load --platform linux/arm64 --file - --build-arg "VERSION=$version" \
+    --label "org.opencontainers.image.source=https://github.com/fml-inc/bifrost" \
+    --tag "$image" .
 
 arch=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")
 [[ "$arch" == linux/arm64 ]] || exit 1
